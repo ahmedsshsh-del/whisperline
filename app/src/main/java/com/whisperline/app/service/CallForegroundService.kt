@@ -34,6 +34,8 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.channels.BufferOverflow
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -108,6 +110,8 @@ class CallForegroundService : Service() {
     private var outgoingCallJob: Job? = null
     private var callTimerJob: Job? = null
     private var resetEndedJob: Job? = null
+    private var audioSendJob: Job? = null
+    private var audioSendChannel: Channel<ByteArray>? = null
 
     private var connectivityManager: ConnectivityManager? = null
 
@@ -189,6 +193,8 @@ class CallForegroundService : Service() {
         outgoingCallJob?.cancel()
         callTimerJob?.cancel()
         resetEndedJob?.cancel()
+        audioSendChannel?.close()
+        audioSendJob?.cancel()
         ringtonePlayer.stopAll()
         voiceEngine.stop()
         transport.close()
@@ -206,6 +212,7 @@ class CallForegroundService : Service() {
             }
             onIncomingRing = {
                 Log.d(TAG, "onIncomingRing: incoming call from ${_uiState.value.pairedPeer?.label}")
+                presenceRefreshJob?.cancel()
                 isBackgroundListening = false
                 updateUiState {
                     it.copy(
@@ -548,6 +555,14 @@ class CallForegroundService : Service() {
         networkChangeJob?.cancel()
         networkChangeJob = serviceScope.launch {
             delay(1000L)
+            val state = _uiState.value.callState
+            val isActiveCall = state == CallConnectionState.CONNECTED ||
+                state == CallConnectionState.RINGING_IN ||
+                state == CallConnectionState.RINGING_OUT
+            if (isActiveCall && transport.isUsingRelay.value) {
+                Log.d(TAG, "scheduleNetworkChangeRefresh: skipping onNetworkChanged during active relay call (state=$state)")
+                return@launch
+            }
             Log.d(TAG, "scheduleNetworkChangeRefresh: network settled, rebinding transport and refreshing presence")
             transport.onNetworkChanged()
             if (_uiState.value.pairedPeer != null) {
@@ -575,13 +590,34 @@ class CallForegroundService : Service() {
         acquireWakeLock()
         startForegroundCompat(buildReadyNotification(), includeMic = hasRecordAudioPermission())
 
+        val channel = Channel<ByteArray>(capacity = 8, onBufferOverflow = BufferOverflow.DROP_OLDEST)
+        audioSendChannel?.close()
+        audioSendChannel = channel
+        audioSendJob?.cancel()
+        audioSendJob = serviceScope.launch(Dispatchers.IO) {
+            var pendingPackets = 0L
+            var lastUiUpdateMs = 0L
+            for (frame in channel) {
+                transport.sendAudioFrame(frame)
+                pendingPackets++
+                val now = System.currentTimeMillis()
+                if (pendingPackets >= 10L || now - lastUiUpdateMs >= 200L) {
+                    lastUiUpdateMs = now
+                    val delta = pendingPackets
+                    pendingPackets = 0L
+                    updateUiState { it.copy(packetsSent = it.packetsSent + delta) }
+                }
+            }
+            if (pendingPackets > 0L) {
+                val delta = pendingPackets
+                updateUiState { it.copy(packetsSent = it.packetsSent + delta) }
+            }
+        }
+
         voiceEngine.setMuted(_uiState.value.isMuted)
         voiceEngine.setSpeakerphone(_uiState.value.isSpeakerOn)
         voiceEngine.start { opusFrame ->
-            serviceScope.launch(Dispatchers.IO) {
-                transport.sendAudioFrame(opusFrame)
-            }
-            updateUiState { it.copy(packetsSent = it.packetsSent + 1L) }
+            channel.trySend(opusFrame)
         }
 
         callTimerJob = serviceScope.launch {
@@ -596,6 +632,10 @@ class CallForegroundService : Service() {
         callTimerJob?.cancel()
         callTimerJob = null
         voiceEngine.stop()
+        audioSendChannel?.close()
+        audioSendChannel = null
+        audioSendJob?.cancel()
+        audioSendJob = null
         releaseWakeLock()
         startForegroundCompat(buildReadyNotification(), includeMic = false)
     }

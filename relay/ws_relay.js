@@ -4,6 +4,7 @@ const http = require("http");
 const { WebSocketServer, WebSocket } = require("ws");
 
 const PORT = parseInt(process.env.PORT || "8080", 10);
+const HEARTBEAT_INTERVAL_MS = 15_000;
 const HEADER_SIZE = 24; // 4B magic + 16B room_token + 4B sender_slot
 const MAGIC_REG = Buffer.from("WLRG", "ascii");
 const MAGIC_FWD = Buffer.from("WLFW", "ascii");
@@ -57,6 +58,11 @@ const server = http.createServer((req, res) => {
 const wss = new WebSocketServer({ server });
 
 wss.on("connection", (ws) => {
+  ws.isAlive = true;
+  ws.on("pong", () => {
+    ws.isAlive = true;
+  });
+
   ws.on("message", (raw, isBinary) => {
     if (!isBinary) return;
     const data = Buffer.isBuffer(raw) ? raw : Buffer.from(raw);
@@ -90,6 +96,24 @@ wss.on("connection", (ws) => {
 
   ws.on("close", () => cleanupSocket(ws));
   ws.on("error", () => cleanupSocket(ws));
+});
+
+const heartbeatTimer = setInterval(() => {
+  for (const ws of wss.clients) {
+    if (ws.isAlive === false) {
+      cleanupSocket(ws);
+      ws.terminate();
+      continue;
+    }
+    ws.isAlive = false;
+    ws.ping();
+  }
+}, HEARTBEAT_INTERVAL_MS);
+
+heartbeatTimer.unref();
+
+wss.on("close", () => {
+  clearInterval(heartbeatTimer);
 });
 
 server.listen(PORT, () => {
