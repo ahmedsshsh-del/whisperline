@@ -1,0 +1,97 @@
+"use strict";
+
+const http = require("http");
+const { WebSocketServer, WebSocket } = require("ws");
+
+const PORT = parseInt(process.env.PORT || "8080", 10);
+const HEADER_SIZE = 24; // 4B magic + 16B room_token + 4B sender_slot
+const MAGIC_REG = Buffer.from("WLRG", "ascii");
+const MAGIC_FWD = Buffer.from("WLFW", "ascii");
+const REPLY_OK = Buffer.from("WLOK", "ascii");
+
+// roomHex -> Map<slotHex, WebSocket>
+const rooms = new Map();
+
+function upsertSlot(roomHex, slotHex, ws) {
+  let room = rooms.get(roomHex);
+  if (!room) {
+    room = new Map();
+    rooms.set(roomHex, room);
+  }
+  if (room.has(slotHex)) {
+    room.delete(slotHex);
+  } else if (room.size >= 2) {
+    const oldestSlot = room.keys().next().value;
+    room.delete(oldestSlot);
+  }
+  room.set(slotHex, ws);
+  ws._wlRoom = roomHex;
+  ws._wlSlot = slotHex;
+}
+
+function cleanupSocket(ws) {
+  const roomHex = ws._wlRoom;
+  const slotHex = ws._wlSlot;
+  if (!roomHex || !slotHex) return;
+  const room = rooms.get(roomHex);
+  if (room && room.get(slotHex) === ws) {
+    room.delete(slotHex);
+    if (room.size === 0) {
+      rooms.delete(roomHex);
+    }
+  }
+  ws._wlRoom = null;
+  ws._wlSlot = null;
+}
+
+const server = http.createServer((req, res) => {
+  if ((req.method === "GET" || req.method === "HEAD") && req.url === "/") {
+    res.writeHead(200, { "Content-Type": "text/plain; charset=utf-8" });
+    res.end(req.method === "HEAD" ? undefined : "WhisperLine WS Relay");
+    return;
+  }
+  res.writeHead(404, { "Content-Type": "text/plain; charset=utf-8" });
+  res.end("Not Found");
+});
+
+const wss = new WebSocketServer({ server });
+
+wss.on("connection", (ws) => {
+  ws.on("message", (raw, isBinary) => {
+    if (!isBinary) return;
+    const data = Buffer.isBuffer(raw) ? raw : Buffer.from(raw);
+    if (data.length < HEADER_SIZE) return;
+
+    const magic = data.subarray(0, 4);
+    const roomHex = data.subarray(4, 20).toString("hex");
+    const slotHex = data.subarray(20, 24).toString("hex");
+
+    if (magic.equals(MAGIC_REG)) {
+      upsertSlot(roomHex, slotHex, ws);
+      if (ws.readyState === WebSocket.OPEN) {
+        ws.send(REPLY_OK, { binary: true });
+      }
+      return;
+    }
+
+    if (magic.equals(MAGIC_FWD)) {
+      if (data.length <= HEADER_SIZE) return;
+      upsertSlot(roomHex, slotHex, ws);
+      const room = rooms.get(roomHex);
+      if (!room) return;
+      const payload = data.subarray(HEADER_SIZE);
+      for (const [peerSlot, peerWs] of room.entries()) {
+        if (peerSlot !== slotHex && peerWs.readyState === WebSocket.OPEN) {
+          peerWs.send(payload, { binary: true });
+        }
+      }
+    }
+  });
+
+  ws.on("close", () => cleanupSocket(ws));
+  ws.on("error", () => cleanupSocket(ws));
+});
+
+server.listen(PORT, () => {
+  console.log(`WhisperLine WS Relay listening on port ${PORT}`);
+});

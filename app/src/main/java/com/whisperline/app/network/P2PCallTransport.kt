@@ -1,0 +1,1502 @@
+package com.whisperline.app.network
+
+import android.content.Context
+import android.util.Base64
+import android.util.Log
+import com.whisperline.app.crypto.CallCrypto
+import com.whisperline.app.crypto.IdentityManager
+import com.whisperline.app.crypto.PairedPeer
+import com.whisperline.app.crypto.SessionKeys
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineExceptionHandler
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.Response
+import okhttp3.WebSocket
+import okhttp3.WebSocketListener
+import okio.ByteString
+import org.bouncycastle.crypto.params.X25519PrivateKeyParameters
+import java.io.Closeable
+import java.net.DatagramPacket
+import java.net.DatagramSocket
+import java.net.InetAddress
+import java.net.InetSocketAddress
+import java.net.SocketException
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import java.security.SecureRandom
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicLong
+
+enum class CallConnectionState {
+    IDLE,
+    DISCOVERING,
+    PUNCHING,
+    RINGING_OUT,
+    RINGING_IN,
+    CONNECTED,
+    ENDED
+}
+
+/**
+ * Coordinates STUN endpoint discovery, Mainline DHT signaling, UDP hole punching,
+ * ephemeral X25519 + Ed25519 session handshake, encrypted control messages, and Opus audio transport.
+ */
+class P2PCallTransport(
+    private val identityManager: IdentityManager,
+    private val context: Context? = null
+) : Closeable {
+
+    private val scope = CoroutineScope(
+        SupervisorJob() + Dispatchers.IO + CoroutineExceptionHandler { _, t ->
+            Log.e(TAG, "Unhandled transport coroutine error", t)
+        }
+    )
+    private val router = UdpSocketRouter()
+    private val dhtClient = DhtClient(router, identityManager)
+    private val random = SecureRandom()
+
+    private val _state = MutableStateFlow(CallConnectionState.IDLE)
+    val state: StateFlow<CallConnectionState> = _state.asStateFlow()
+
+    private val _relayConnected = MutableStateFlow(false)
+    val relayConnected: StateFlow<Boolean> = _relayConnected.asStateFlow()
+
+    private val _isUsingRelay = MutableStateFlow(false)
+    val isUsingRelay: StateFlow<Boolean> = _isUsingRelay.asStateFlow()
+
+    var onAudioFrameReceived: ((ByteArray) -> Unit)? = null
+    var onIncomingRing: (() -> Unit)? = null
+    var onCallAccepted: (() -> Unit)? = null
+    var onCallRejected: (() -> Unit)? = null
+    var onCallEnded: ((String) -> Unit)? = null
+
+    @Volatile
+    private var currentPeer: PairedPeer? = null
+
+    @Volatile
+    private var pairingSecret: ByteArray? = null
+
+    @Volatile
+    private var punchTag: ByteArray? = null
+
+    @Volatile
+    private var isInitiator: Boolean = false
+
+    @Volatile
+    private var localEphPriv: X25519PrivateKeyParameters? = null
+
+    @Volatile
+    private var localEphPub: ByteArray? = null
+
+    @Volatile
+    private var sessionKeys: SessionKeys? = null
+
+    @Volatile
+    private var activePeerAddress: InetSocketAddress? = null
+
+    @Volatile
+    private var punchAckDeferred: CompletableDeferred<InetSocketAddress>? = null
+
+    @Volatile
+    private var helloAckDeferred: CompletableDeferred<Unit>? = null
+
+    private val txControlSeq = AtomicLong(1L)
+    private val txAudioSeq = AtomicLong(1L)
+    private val lastPunchEchoMs = AtomicLong(0L)
+    private val rxControlWindow = ReplayWindow()
+    private val rxAudioWindow = ReplayWindow()
+
+    private var keepaliveJob: Job? = null
+    private var idlePinholeJob: Job? = null
+    private var activeCallJob: Job? = null
+    private var lanListenerJob: Job? = null
+    private var lanAnnouncerJob: Job? = null
+    private var relayRegJob: Job? = null
+    private var wsReconnectJob: Job? = null
+
+    private val okHttpClient: OkHttpClient by lazy {
+        OkHttpClient.Builder()
+            .pingInterval(WS_PING_INTERVAL_SEC, TimeUnit.SECONDS)
+            .build()
+    }
+
+    @Volatile
+    private var activeWebSocket: WebSocket? = null
+
+    @Volatile
+    private var activeWsUrl: String? = null
+
+    @Volatile
+    private var wsConnecting: Boolean = false
+
+    @Volatile
+    private var wsOpenDeferred: CompletableDeferred<Boolean>? = null
+
+    @Volatile
+    private var relayAddressString: String? = null
+
+    @Volatile
+    private var relaySocketAddr: InetSocketAddress? = null
+
+    @Volatile
+    private var roomToken: ByteArray? = null
+
+    private val mySlot: ByteArray by lazy {
+        CallCrypto.sha256(identityManager.getMyEd25519PublicKey()).copyOfRange(0, RELAY_SLOT_SIZE)
+    }
+
+    @Volatile
+    private var latestLocalEndpoint: StunEndpoint? = null
+
+    @Volatile
+    private var activeUpnpMapping: UpnpMapping? = null
+
+    @Volatile
+    private var lastKnownPeerRecord: PeerEndpointRecord? = null
+
+    @Volatile
+    private var latestLanPeerEndpoint: PeerEndpointRecord? = null
+
+    @Volatile
+    private var latestLanPeerTimestampMs: Long = 0L
+
+    @Volatile
+    private var lanPairingSecret: ByteArray? = null
+
+    @Volatile
+    private var lanSocket: DatagramSocket? = null
+
+    init {
+        router.onP2PPacket = { data, sender ->
+            handleIncomingPacket(data, sender)
+        }
+    }
+
+    suspend fun discoverLocalEndpoint(): StunEndpoint? = withContext(Dispatchers.IO) {
+        var endpoint = StunClient.discoverEndpoint(router, context) ?: return@withContext null
+        val localIp = endpoint.localIp
+        if (!endpoint.isSymmetricNat && localIp != null && isPrivateLanIp(localIp)) {
+            val mapping = UpnpPortMapper.mapUdpPort(localIp, endpoint.localPort)
+            if (mapping != null) {
+                activeUpnpMapping = mapping
+                val useMappedPort = mapping.externalIp == null || mapping.externalIp == endpoint.publicIp
+                endpoint = endpoint.copy(
+                    publicPort = if (useMappedPort) mapping.externalPort else endpoint.publicPort,
+                    upnpOpen = useMappedPort
+                )
+            }
+        }
+        endpoint
+    }
+
+    private fun isPrivateLanIp(ip: String?): Boolean {
+        if (ip.isNullOrBlank()) return false
+        val parts = ip.split('.')
+        if (parts.size != 4) return false
+        val a = parts[0].toIntOrNull() ?: return false
+        val b = parts[1].toIntOrNull() ?: return false
+        // Exclude CGNAT 100.64.0.0/10
+        if (a == 100 && b in 64..127) return false
+        return (a == 192 && b == 168) ||
+            (a == 172 && b in 16..31) ||
+            (a == 10)
+    }
+
+    fun setRelayAddress(addr: String?) {
+        val cleaned = addr?.trim()?.takeIf { it.isNotEmpty() }
+        relayAddressString = cleaned
+        relaySocketAddr = null
+        _relayConnected.value = false
+        if (cleaned == null) {
+            relayRegJob?.cancel()
+            relayRegJob = null
+            disconnectWebSocketRelay()
+            return
+        }
+        val wsUrl = parseWebSocketUrl(cleaned)
+        if (wsUrl != null) {
+            relayRegJob?.cancel()
+            relayRegJob = null
+            if (identityManager.getPairedPeer() != null) {
+                ensureWebSocketConnected(forceReconnect = wsUrl != activeWsUrl)
+            }
+            return
+        }
+        disconnectWebSocketRelay()
+        scope.launch {
+            val resolved = resolveRelayAddressIfNeeded()
+            if (resolved != null && identityManager.getPairedPeer() != null) {
+                sendRelayRegistration()
+                ensureRelayRegistrationLoop()
+            }
+        }
+    }
+
+    private fun parseWebSocketUrl(raw: String?): String? {
+        val trimmed = raw?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+        return when {
+            trimmed.startsWith("wss://", ignoreCase = true) -> "wss://" + trimmed.substring(6)
+            trimmed.startsWith("ws://", ignoreCase = true) -> "ws://" + trimmed.substring(5)
+            trimmed.startsWith("https://", ignoreCase = true) -> "wss://" + trimmed.substring(8)
+            trimmed.startsWith("http://", ignoreCase = true) -> "ws://" + trimmed.substring(7)
+            !trimmed.contains(':') && trimmed.any { it.isLetter() } -> "wss://$trimmed"
+            else -> null
+        }
+    }
+
+    private fun buildRelayRegPacket(): ByteArray? {
+        val token = getOrDeriveRoomToken() ?: return null
+        return ByteArray(4 + RELAY_ROOM_TOKEN_SIZE + RELAY_SLOT_SIZE).apply {
+            System.arraycopy(RELAY_REG_MAGIC, 0, this, 0, 4)
+            System.arraycopy(token, 0, this, 4, RELAY_ROOM_TOKEN_SIZE)
+            System.arraycopy(mySlot, 0, this, 4 + RELAY_ROOM_TOKEN_SIZE, RELAY_SLOT_SIZE)
+        }
+    }
+
+    private fun wrapRelayForwardPacket(wlPacket: ByteArray): ByteArray? {
+        val token = getOrDeriveRoomToken() ?: return null
+        return ByteArray(4 + RELAY_ROOM_TOKEN_SIZE + RELAY_SLOT_SIZE + wlPacket.size).apply {
+            System.arraycopy(RELAY_FWD_MAGIC, 0, this, 0, 4)
+            System.arraycopy(token, 0, this, 4, RELAY_ROOM_TOKEN_SIZE)
+            System.arraycopy(mySlot, 0, this, 4 + RELAY_ROOM_TOKEN_SIZE, RELAY_SLOT_SIZE)
+            System.arraycopy(wlPacket, 0, this, 4 + RELAY_ROOM_TOKEN_SIZE + RELAY_SLOT_SIZE, wlPacket.size)
+        }
+    }
+
+    private fun disconnectWebSocketRelay() {
+        wsReconnectJob?.cancel()
+        wsReconnectJob = null
+        wsConnecting = false
+        wsOpenDeferred?.complete(false)
+        wsOpenDeferred = null
+        val prev = activeWebSocket
+        activeWebSocket = null
+        activeWsUrl = null
+        if (prev != null) {
+            try {
+                prev.close(1000, "Relay closed")
+            } catch (_: Exception) {
+            }
+        }
+        _relayConnected.value = false
+    }
+
+    private fun scheduleWebSocketReconnect() {
+        if (wsReconnectJob?.isActive == true) return
+        val url = parseWebSocketUrl(relayAddressString) ?: return
+        if (identityManager.getPairedPeer() == null) return
+        wsReconnectJob = scope.launch {
+            delay(WS_RECONNECT_DELAY_MS)
+            wsReconnectJob = null
+            if (parseWebSocketUrl(relayAddressString) == url && identityManager.getPairedPeer() != null) {
+                ensureWebSocketConnected(forceReconnect = true)
+            }
+        }
+    }
+
+    private fun ensureWebSocketConnected(forceReconnect: Boolean = false) {
+        val url = parseWebSocketUrl(relayAddressString) ?: return
+        if (identityManager.getPairedPeer() == null) return
+        val existing = activeWebSocket
+        if (!forceReconnect && existing != null && activeWsUrl == url && (_relayConnected.value || wsConnecting)) {
+            return
+        }
+
+        wsReconnectJob?.cancel()
+        wsReconnectJob = null
+        activeWebSocket = null
+        if (existing != null) {
+            try {
+                existing.close(1000, "Reconnecting")
+            } catch (_: Exception) {
+            }
+        }
+
+        _relayConnected.value = false
+        activeWsUrl = url
+        wsConnecting = true
+        val openDeferred = CompletableDeferred<Boolean>()
+        wsOpenDeferred = openDeferred
+
+        val request = try {
+            Request.Builder().url(url).build()
+        } catch (e: Exception) {
+            Log.w(TAG, "Invalid WebSocket relay URL: ${e.message}")
+            wsConnecting = false
+            openDeferred.complete(false)
+            return
+        }
+
+        val listener = object : WebSocketListener() {
+            override fun onOpen(webSocket: WebSocket, response: Response) {
+                if (activeWebSocket !== webSocket) {
+                    webSocket.close(1000, null)
+                    return
+                }
+                wsConnecting = false
+                openDeferred.complete(true)
+                val regPacket = buildRelayRegPacket()
+                if (regPacket != null) {
+                    webSocket.send(ByteString.of(*regPacket))
+                }
+            }
+
+            override fun onMessage(webSocket: WebSocket, bytes: ByteString) {
+                if (activeWebSocket !== webSocket) return
+                val data = bytes.toByteArray()
+                if (data.size == 4 && data.contentEquals(RELAY_OK_MAGIC)) {
+                    _relayConnected.value = true
+                    return
+                }
+                handleIncomingPacket(data, WS_RELAY_SENTINEL_ADDR, fromRelayOverride = true)
+            }
+
+            override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+                if (activeWebSocket !== webSocket) return
+                Log.w(TAG, "WebSocket relay failure: ${t.message}")
+                activeWebSocket = null
+                wsConnecting = false
+                openDeferred.complete(false)
+                _relayConnected.value = false
+                scheduleWebSocketReconnect()
+            }
+
+            override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
+                if (activeWebSocket !== webSocket) return
+                Log.d(TAG, "WebSocket relay closed ($code)")
+                activeWebSocket = null
+                wsConnecting = false
+                openDeferred.complete(false)
+                _relayConnected.value = false
+                scheduleWebSocketReconnect()
+            }
+        }
+
+        activeWebSocket = okHttpClient.newWebSocket(request, listener)
+    }
+
+    private fun sendWebSocketRegistration() {
+        val ws = activeWebSocket ?: return
+        val regPacket = buildRelayRegPacket() ?: return
+        ws.send(ByteString.of(*regPacket))
+    }
+
+    private suspend fun resolveRelayAddressIfNeeded(): InetSocketAddress? {
+        relaySocketAddr?.let { return it }
+        val raw = relayAddressString ?: return null
+        val parsed = withContext(Dispatchers.IO) { parseRelayAddress(raw) }
+        if (relayAddressString == raw) {
+            relaySocketAddr = parsed
+        }
+        return parsed
+    }
+
+    private fun parseRelayAddress(raw: String): InetSocketAddress? {
+        val trimmed = raw.trim()
+        if (trimmed.isEmpty()) return null
+
+        val host: String
+        val port: Int
+        if (trimmed.startsWith("[")) {
+            val closeIdx = trimmed.indexOf(']')
+            if (closeIdx <= 1) return null
+            host = trimmed.substring(1, closeIdx)
+            val rest = trimmed.substring(closeIdx + 1)
+            port = if (rest.startsWith(":")) {
+                rest.substring(1).toIntOrNull()?.takeIf { it in 1..65535 } ?: return null
+            } else if (rest.isEmpty()) {
+                RELAY_DEFAULT_PORT
+            } else {
+                return null
+            }
+        } else {
+            val firstColon = trimmed.indexOf(':')
+            val lastColon = trimmed.lastIndexOf(':')
+            if (firstColon != -1 && firstColon == lastColon) {
+                host = trimmed.substring(0, firstColon).trim()
+                port = trimmed.substring(firstColon + 1).trim().toIntOrNull()
+                    ?.takeIf { it in 1..65535 } ?: return null
+            } else {
+                host = trimmed
+                port = RELAY_DEFAULT_PORT
+            }
+        }
+
+        if (host.isEmpty()) return null
+        return try {
+            InetSocketAddress(InetAddress.getByName(host), port)
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun getOrDeriveRoomToken(): ByteArray? {
+        roomToken?.let { return it }
+        val secret = pairingSecret ?: identityManager.getPairedPeer()?.let {
+            identityManager.derivePairingSecret(it)
+        } ?: return null
+        return CallCrypto.hkdfSha256(
+            secret,
+            RELAY_ROOM_SALT,
+            ByteArray(0),
+            RELAY_ROOM_TOKEN_SIZE
+        ).also { roomToken = it }
+    }
+
+    private suspend fun sendRelayRegistration() {
+        if (parseWebSocketUrl(relayAddressString) != null) {
+            ensureWebSocketConnected()
+            sendWebSocketRegistration()
+            return
+        }
+        val relayAddr = resolveRelayAddressIfNeeded() ?: return
+        val packet = buildRelayRegPacket() ?: return
+        router.send(packet, relayAddr)
+    }
+
+    private fun ensureRelayRegistrationLoop() {
+        if (parseWebSocketUrl(relayAddressString) != null) return
+        if (relayRegJob?.isActive == true) return
+        relayRegJob = scope.launch {
+            while (isActive) {
+                delay(RELAY_REG_INTERVAL_MS)
+                if (relayAddressString != null && identityManager.getPairedPeer() != null) {
+                    sendRelayRegistration()
+                }
+            }
+        }
+    }
+
+    private suspend fun sendPacketToPeer(wlPacket: ByteArray) {
+        if (_isUsingRelay.value) {
+            if (parseWebSocketUrl(relayAddressString) != null) {
+                val ws = activeWebSocket ?: return
+                val wrapped = wrapRelayForwardPacket(wlPacket) ?: return
+                ws.send(ByteString.of(*wrapped))
+                return
+            }
+            val relayAddr = relaySocketAddr
+            if (relayAddr != null) {
+                val wrapped = wrapRelayForwardPacket(wlPacket) ?: return
+                router.send(wrapped, relayAddr)
+                return
+            }
+        }
+        val target = activePeerAddress ?: return
+        router.send(wlPacket, target)
+    }
+
+    fun onNetworkChanged() {
+        Log.d(TAG, "onNetworkChanged: clearing cached endpoints and rebinding UDP socket (state=${_state.value})")
+        val prevMapping = activeUpnpMapping
+        activeUpnpMapping = null
+        if (prevMapping != null) {
+            scope.launch {
+                UpnpPortMapper.removePortMapping(prevMapping)
+            }
+        }
+        latestLanPeerEndpoint = null
+        latestLanPeerTimestampMs = 0L
+        latestLocalEndpoint = null
+        _relayConnected.value = false
+        if (_state.value == CallConnectionState.IDLE || _state.value == CallConnectionState.ENDED) {
+            activePeerAddress = null
+        }
+        router.rebind()
+        if (relayAddressString != null && identityManager.getPairedPeer() != null) {
+            if (parseWebSocketUrl(relayAddressString) != null) {
+                ensureWebSocketConnected(forceReconnect = true)
+            } else {
+                scope.launch {
+                    relaySocketAddr = null
+                    sendRelayRegistration()
+                    ensureRelayRegistrationLoop()
+                }
+            }
+        }
+    }
+
+    suspend fun startOutgoingCall(
+        peer: PairedPeer,
+        manualPeerEndpoint: PeerEndpointRecord? = null
+    ): Boolean = withContext(Dispatchers.IO) {
+        try {
+            ensureActive()
+            Log.d(TAG, "startOutgoingCall: peer=${peer.label}, manual=${manualPeerEndpoint != null}")
+            prepareSession(peer, initiator = true)
+            _state.value = CallConnectionState.DISCOVERING
+
+            val localEndpoint = discoverLocalEndpoint()
+            ensureActive()
+            latestLocalEndpoint = localEndpoint
+            val secret = pairingSecret ?: return@withContext false
+
+            ensureLanDiscoveryStarted(secret)
+            broadcastLanEndpoint(localEndpoint, secret)
+            if (relayAddressString != null) {
+                sendRelayRegistration()
+                ensureRelayRegistrationLoop()
+            }
+
+            if (localEndpoint != null) {
+                Log.d(TAG, "startOutgoingCall: STUN ${localEndpoint.publicIp}:${localEndpoint.publicPort} (local ${localEndpoint.localIp}:${localEndpoint.localPort})")
+                scope.launch {
+                    dhtClient.publishEndpoint(localEndpoint, peer, secret)
+                }
+            } else {
+                Log.w(TAG, "startOutgoingCall: STUN failed, continuing with LAN/DHT lookup")
+            }
+
+            val peerRecord = manualPeerEndpoint ?: fetchPeerEndpointWithRetry(peer, secret)
+            ensureActive()
+
+            var directReady = false
+            if (peerRecord != null) {
+                lastKnownPeerRecord = peerRecord
+                _state.value = CallConnectionState.PUNCHING
+                directReady = performHolePunch(peerRecord)
+                ensureActive()
+            } else {
+                Log.w(TAG, "startOutgoingCall: peer endpoint not found")
+            }
+
+            if (!directReady) {
+                val wsUrl = parseWebSocketUrl(relayAddressString)
+                if (wsUrl != null) {
+                    Log.i(TAG, "startOutgoingCall: direct P2P failed, falling back to WebSocket relay $wsUrl")
+                    _isUsingRelay.value = true
+                    activePeerAddress = WS_RELAY_SENTINEL_ADDR
+                    ensureWebSocketConnected()
+                    if (!_relayConnected.value) {
+                        val deferred = wsOpenDeferred
+                        if (deferred != null && !deferred.isCompleted) {
+                            withTimeoutOrNull(WS_CONNECT_WAIT_MS) { deferred.await() }
+                        }
+                    }
+                    sendWebSocketRegistration()
+                } else {
+                    val relayAddr = resolveRelayAddressIfNeeded()
+                    if (relayAddr != null) {
+                        Log.i(TAG, "startOutgoingCall: direct P2P failed, falling back to UDP relay $relayAddr")
+                        _isUsingRelay.value = true
+                        activePeerAddress = relayAddr
+                        sendRelayRegistration()
+                        ensureRelayRegistrationLoop()
+                    } else {
+                        val reason = if (peerRecord == null) "Peer endpoint not found" else "NAT hole punch timed out"
+                        Log.w(TAG, "startOutgoingCall: $reason (no relay configured)")
+                        endCallInternal(reason)
+                        return@withContext false
+                    }
+                }
+            }
+
+            val handshakeOk = performInitiatorHandshake()
+            ensureActive()
+            if (!handshakeOk) {
+                Log.w(TAG, "startOutgoingCall: handshake failed")
+                endCallInternal("Handshake failed")
+                return@withContext false
+            }
+
+            _state.value = CallConnectionState.RINGING_OUT
+            startKeepaliveLoop()
+            sendControl(CTRL_RING)
+            Log.d(TAG, "startOutgoingCall: ringing out to $activePeerAddress")
+            true
+        } catch (e: CancellationException) {
+            Log.d(TAG, "startOutgoingCall: cancelled")
+            throw e
+        }
+    }
+
+    suspend fun startListeningForCall(
+        peer: PairedPeer,
+        manualPeerEndpoint: PeerEndpointRecord? = null,
+        endpoint: StunEndpoint? = null
+    ): Boolean = withContext(Dispatchers.IO) {
+        Log.d(TAG, "startListeningForCall: peer=${peer.label}, providedEndpoint=${endpoint != null}")
+        prepareSession(peer, initiator = false)
+        _state.value = CallConnectionState.DISCOVERING
+
+        val localEndpoint = endpoint ?: discoverLocalEndpoint()
+        latestLocalEndpoint = localEndpoint
+        val secret = pairingSecret ?: return@withContext false
+
+        ensureLanDiscoveryStarted(secret)
+        broadcastLanEndpoint(localEndpoint, secret)
+        if (relayAddressString != null) {
+            sendRelayRegistration()
+            ensureRelayRegistrationLoop()
+        }
+
+        val dhtPublished = if (localEndpoint != null) {
+            dhtClient.publishEndpoint(localEndpoint, peer, secret).also { ok ->
+                Log.d(TAG, "startListeningForCall: DHT publish=$ok")
+            }
+        } else {
+            Log.w(TAG, "startListeningForCall: no STUN endpoint, skipping DHT publish (LAN only)")
+            false
+        }
+
+        val peerRecord = manualPeerEndpoint ?: fetchPeerEndpointWithRetry(peer, secret)
+        if (peerRecord != null) {
+            lastKnownPeerRecord = peerRecord
+            _state.value = CallConnectionState.PUNCHING
+            performHolePunch(peerRecord)
+        } else {
+            Log.d(TAG, "startListeningForCall: no peer endpoint yet, waiting for incoming punch/hello")
+        }
+
+        if (_state.value != CallConnectionState.RINGING_IN &&
+            _state.value != CallConnectionState.RINGING_OUT &&
+            _state.value != CallConnectionState.CONNECTED
+        ) {
+            _state.value = CallConnectionState.IDLE
+            startIdlePinholeKeepalive()
+        }
+
+        dhtPublished
+    }
+
+    suspend fun acceptCall() {
+        if (_state.value != CallConnectionState.RINGING_IN) return
+        _state.value = CallConnectionState.CONNECTED
+        sendControl(CTRL_ACCEPT)
+        startKeepaliveLoop()
+    }
+
+    suspend fun rejectCall() {
+        if (_state.value == CallConnectionState.RINGING_IN) {
+            sendControl(CTRL_REJECT)
+        }
+        endCallInternal("Call rejected")
+    }
+
+    suspend fun hangup() {
+        if (_state.value != CallConnectionState.ENDED && _state.value != CallConnectionState.IDLE) {
+            sendControl(CTRL_HANGUP)
+        }
+        endCallInternal("Call ended")
+    }
+
+    suspend fun sendAudioFrame(opusFrame: ByteArray) {
+        if (_state.value != CallConnectionState.CONNECTED) return
+        val keys = sessionKeys ?: return
+        if (!_isUsingRelay.value && activePeerAddress == null) return
+
+        val seq = txAudioSeq.getAndIncrement()
+        val header = buildSessionHeader(PKT_AUDIO, keys.sessionId, seq)
+        val nonce = CallCrypto.buildNonce(PKT_AUDIO, seq)
+        val encrypted = CallCrypto.aeadEncrypt(keys.txKey, nonce, opusFrame, aad = header)
+
+        val packet = ByteArray(header.size + encrypted.size)
+        System.arraycopy(header, 0, packet, 0, header.size)
+        System.arraycopy(encrypted, 0, packet, header.size, encrypted.size)
+        sendPacketToPeer(packet)
+    }
+
+    fun createManualInviteToken(endpoint: StunEndpoint, pairingSecret: ByteArray): String =
+        Companion.createManualInviteToken(endpoint, pairingSecret)
+
+    fun parseManualInviteToken(token: String, pairingSecret: ByteArray): PeerEndpointRecord? =
+        Companion.parseManualInviteToken(token, pairingSecret)
+
+    private fun prepareSession(peer: PairedPeer, initiator: Boolean) {
+        keepaliveJob?.cancel()
+        idlePinholeJob?.cancel()
+        activeCallJob?.cancel()
+
+        val secret = identityManager.derivePairingSecret(peer)
+        val (ephPriv, ephPub) = CallCrypto.generateEphemeralKeyPair()
+
+        currentPeer = peer
+        pairingSecret = secret
+        roomToken = CallCrypto.hkdfSha256(secret, RELAY_ROOM_SALT, ByteArray(0), RELAY_ROOM_TOKEN_SIZE)
+        punchTag = CallCrypto.hkdfSha256(secret, PUNCH_TAG_SALT, ByteArray(0), PUNCH_TAG_SIZE)
+        isInitiator = initiator
+        localEphPriv = ephPriv
+        localEphPub = ephPub
+        sessionKeys = null
+        activePeerAddress = null
+        _isUsingRelay.value = false
+        txControlSeq.set(1L)
+        txAudioSeq.set(1L)
+        lastPunchEchoMs.set(0L)
+        rxControlWindow.reset()
+        rxAudioWindow.reset()
+    }
+
+    private suspend fun fetchPeerEndpointWithRetry(
+        peer: PairedPeer,
+        secret: ByteArray
+    ): PeerEndpointRecord? {
+        val myLocalIp = latestLocalEndpoint?.localIp ?: StunClient.getLocalIpv4(context)
+        getFreshLanPeerEndpoint(myLocalIp)?.let { lan ->
+            Log.d(TAG, "fetchPeerEndpointWithRetry: using fresh same-subnet LAN endpoint ${lan.localIp}:${lan.localPort}")
+            return lan
+        }
+
+        repeat(3) { attempt ->
+            val currentLocalIp = latestLocalEndpoint?.localIp ?: StunClient.getLocalIpv4(context)
+            getFreshLanPeerEndpoint(currentLocalIp)?.let { lan ->
+                Log.d(TAG, "fetchPeerEndpointWithRetry: using fresh same-subnet LAN endpoint on attempt ${attempt + 1}")
+                return lan
+            }
+            val record = dhtClient.fetchPeerEndpoint(peer, secret)
+            if (record != null) {
+                Log.d(TAG, "fetchPeerEndpointWithRetry: DHT returned ${record.publicIp}:${record.publicPort} on attempt ${attempt + 1}")
+                return record
+            }
+            if (attempt < 2) delay(1000L)
+        }
+        Log.w(TAG, "fetchPeerEndpointWithRetry: failed to find peer endpoint via LAN or DHT")
+        return null
+    }
+
+    private fun getFreshLanPeerEndpoint(myLocalIp: String?): PeerEndpointRecord? {
+        val record = latestLanPeerEndpoint ?: return null
+        val ageMs = System.currentTimeMillis() - latestLanPeerTimestampMs
+        if (ageMs !in 0..LAN_ENDPOINT_MAX_AGE_MS) return null
+        if (!isSameSubnet(record.localIp, myLocalIp)) return null
+        return record
+    }
+
+    private fun isSameSubnet(ipA: String?, ipB: String?): Boolean {
+        if (ipA.isNullOrBlank() || ipB.isNullOrBlank()) return false
+        val partsA = ipA.split('.')
+        val partsB = ipB.split('.')
+        if (partsA.size != 4 || partsB.size != 4) return false
+        return try {
+            val addrA = InetAddress.getByName(ipA)
+            val addrB = InetAddress.getByName(ipB)
+            addrA.isSiteLocalAddress && addrB.isSiteLocalAddress &&
+                partsA[0] == partsB[0] && partsA[1] == partsB[1] && partsA[2] == partsB[2]
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    private fun ensureLanDiscoveryStarted(secret: ByteArray) {
+        lanPairingSecret = secret
+
+        if (lanListenerJob?.isActive != true) {
+            lanListenerJob = scope.launch {
+                var socket: DatagramSocket? = null
+                try {
+                    socket = DatagramSocket(null).apply {
+                        broadcast = true
+                        reuseAddress = true
+                        bind(InetSocketAddress(LAN_DISCOVERY_PORT))
+                    }
+                    lanSocket = socket
+                    Log.d(TAG, "LAN discovery listener bound on port $LAN_DISCOVERY_PORT")
+
+                    val buffer = ByteArray(1024)
+                    while (isActive && !socket.isClosed) {
+                        val packet = DatagramPacket(buffer, buffer.size)
+                        socket.receive(packet)
+                        val len = packet.length
+                        if (len < LAN_MAGIC.size + NONCE_SIZE + 16) continue
+
+                        val data = buffer.copyOf(len)
+                        if (!hasLanMagic(data)) continue
+
+                        val activeSecret = lanPairingSecret ?: continue
+                        val recordKey = DhtClient.deriveRecordKey(activeSecret)
+                        val nonce = data.copyOfRange(LAN_MAGIC.size, LAN_MAGIC.size + NONCE_SIZE)
+                        val ciphertext = data.copyOfRange(LAN_MAGIC.size + NONCE_SIZE, len)
+                        val plaintext = CallCrypto.aeadDecrypt(
+                            key32 = recordKey,
+                            nonce12 = nonce,
+                            ciphertext = ciphertext,
+                            aad = LAN_MAGIC
+                        ) ?: continue
+
+                        val record = PeerEndpointRecord.fromBencodeBytes(plaintext) ?: continue
+                        val myLocalIp = StunClient.getLocalIpv4(context)
+                        if (record.localIp != null && record.localIp == myLocalIp && record.localPort == router.localPort) {
+                            continue
+                        }
+
+                        latestLanPeerEndpoint = record
+                        latestLanPeerTimestampMs = System.currentTimeMillis()
+                        Log.d(TAG, "LAN discovery: cached peer ${record.localIp}:${record.localPort} (public ${record.publicIp}:${record.publicPort})")
+                    }
+                } catch (_: SocketException) {
+                    // Expected when socket is closed.
+                } catch (e: Exception) {
+                    Log.w(TAG, "LAN discovery listener error: ${e.message}")
+                } finally {
+                    try {
+                        socket?.close()
+                    } catch (_: Exception) {
+                    }
+                    if (lanSocket === socket) {
+                        lanSocket = null
+                    }
+                }
+            }
+        }
+
+        if (lanAnnouncerJob?.isActive != true) {
+            lanAnnouncerJob = scope.launch {
+                while (isActive) {
+                    delay(LAN_BROADCAST_INTERVAL_MS)
+                    val activeSecret = lanPairingSecret ?: continue
+                    broadcastLanEndpoint(latestLocalEndpoint, activeSecret)
+                }
+            }
+        }
+    }
+
+    private suspend fun broadcastLanEndpoint(endpoint: StunEndpoint?, secret: ByteArray) {
+        withContext(Dispatchers.IO) {
+            val localIp = endpoint?.localIp ?: StunClient.getLocalIpv4(context)
+            val localPort = endpoint?.localPort ?: router.localPort
+            val publicIp = endpoint?.publicIp ?: localIp ?: return@withContext
+            val publicPort = endpoint?.publicPort ?: localPort
+
+            val record = PeerEndpointRecord(
+                publicIp = publicIp,
+                publicPort = publicPort,
+                localIp = localIp,
+                localPort = localPort,
+                timestamp = System.currentTimeMillis()
+            )
+            val recordKey = DhtClient.deriveRecordKey(secret)
+            val nonce = ByteArray(NONCE_SIZE).also { random.nextBytes(it) }
+            val encrypted = CallCrypto.aeadEncrypt(
+                key32 = recordKey,
+                nonce12 = nonce,
+                plaintext = record.toBencodeBytes(),
+                aad = LAN_MAGIC
+            )
+
+            val payload = ByteArray(LAN_MAGIC.size + NONCE_SIZE + encrypted.size).apply {
+                System.arraycopy(LAN_MAGIC, 0, this, 0, LAN_MAGIC.size)
+                System.arraycopy(nonce, 0, this, LAN_MAGIC.size, NONCE_SIZE)
+                System.arraycopy(encrypted, 0, this, LAN_MAGIC.size + NONCE_SIZE, encrypted.size)
+            }
+
+            try {
+                val broadcastAddr = InetAddress.getByName("255.255.255.255")
+                val packet = DatagramPacket(payload, payload.size, broadcastAddr, LAN_DISCOVERY_PORT)
+                val activeSock = lanSocket
+                if (activeSock != null && !activeSock.isClosed) {
+                    activeSock.send(packet)
+                } else {
+                    DatagramSocket().use { tempSock ->
+                        tempSock.broadcast = true
+                        tempSock.send(packet)
+                    }
+                }
+                Log.d(TAG, "LAN discovery: broadcast endpoint local=$localIp:$localPort public=$publicIp:$publicPort")
+            } catch (e: Exception) {
+                Log.w(TAG, "LAN discovery broadcast failed: ${e.message}")
+            }
+        }
+    }
+
+    private fun hasLanMagic(data: ByteArray): Boolean {
+        if (data.size < LAN_MAGIC.size) return false
+        for (i in LAN_MAGIC.indices) {
+            if (data[i] != LAN_MAGIC[i]) return false
+        }
+        return true
+    }
+
+    fun stopLanDiscovery() {
+        idlePinholeJob?.cancel()
+        idlePinholeJob = null
+        relayRegJob?.cancel()
+        relayRegJob = null
+        disconnectWebSocketRelay()
+        _relayConnected.value = false
+        roomToken = null
+        lastKnownPeerRecord = null
+        lanAnnouncerJob?.cancel()
+        lanAnnouncerJob = null
+        lanListenerJob?.cancel()
+        lanListenerJob = null
+        try {
+            lanSocket?.close()
+        } catch (_: Exception) {
+        }
+        lanSocket = null
+        lanPairingSecret = null
+        latestLanPeerEndpoint = null
+        latestLanPeerTimestampMs = 0L
+    }
+
+    private fun buildPunchPacket(tag: ByteArray): ByteArray =
+        ByteArray(3 + tag.size).apply {
+            this[0] = WL_MAGIC_0
+            this[1] = WL_MAGIC_1
+            this[2] = PKT_PUNCH
+            System.arraycopy(tag, 0, this, 3, tag.size)
+        }
+
+    private fun buildPunchTargets(
+        record: PeerEndpointRecord,
+        includePredictionWindow: Boolean
+    ): List<InetSocketAddress> = buildList {
+        val seen = HashSet<InetSocketAddress>()
+        fun addTarget(ip: String, port: Int) {
+            if (port !in 1..65535) return
+            try {
+                val addr = InetSocketAddress(InetAddress.getByName(ip), port)
+                if (seen.add(addr)) add(addr)
+            } catch (_: Exception) {
+            }
+        }
+
+        addTarget(record.publicIp, record.publicPort)
+        if (includePredictionWindow && record.publicPort > 2) {
+            for (delta in -2..2) {
+                if (delta == 0) continue
+                val candidatePort = record.publicPort + delta
+                if (candidatePort in 1..65535) {
+                    addTarget(record.publicIp, candidatePort)
+                }
+            }
+        }
+        if (!record.localIp.isNullOrBlank() && record.localPort in 1..65535) {
+            addTarget(record.localIp, record.localPort)
+        }
+    }
+
+    private fun startIdlePinholeKeepalive() {
+        idlePinholeJob?.cancel()
+        idlePinholeJob = scope.launch {
+            while (isActive) {
+                delay(IDLE_PINHOLE_KEEPALIVE_INTERVAL_MS)
+                val current = _state.value
+                if (current != CallConnectionState.IDLE) {
+                    if (current == CallConnectionState.ENDED) break
+                    continue
+                }
+                val tag = punchTag ?: continue
+                val localIp = latestLocalEndpoint?.localIp ?: StunClient.getLocalIpv4(context)
+                val record = getFreshLanPeerEndpoint(localIp) ?: lastKnownPeerRecord
+                val targets = if (record != null) {
+                    buildPunchTargets(record, includePredictionWindow = false)
+                } else {
+                    listOfNotNull(activePeerAddress)
+                }
+                if (targets.isEmpty()) continue
+                val punchPacket = buildPunchPacket(tag)
+                for (target in targets) {
+                    router.send(punchPacket, target)
+                }
+                Log.d(TAG, "idlePinholeKeepalive: sent PKT_PUNCH to $targets")
+            }
+        }
+    }
+
+    private suspend fun performHolePunch(record: PeerEndpointRecord): Boolean {
+        val tag = punchTag ?: return false
+        val targets = buildPunchTargets(record, includePredictionWindow = true)
+        if (targets.isEmpty()) {
+            Log.w(TAG, "performHolePunch: no valid targets in $record")
+            return false
+        }
+        Log.d(TAG, "performHolePunch: punching targets=$targets")
+
+        val deferred = CompletableDeferred<InetSocketAddress>()
+        punchAckDeferred = deferred
+
+        val punchPacket = buildPunchPacket(tag)
+
+        val senderJob = scope.launch {
+            val deadline = System.currentTimeMillis() + PUNCH_TIMEOUT_MS
+            while (isActive && !deferred.isCompleted && System.currentTimeMillis() < deadline) {
+                for (target in targets) {
+                    router.send(punchPacket, target)
+                }
+                delay(PUNCH_INTERVAL_MS)
+            }
+        }
+
+        val peerAddr = try {
+            withTimeoutOrNull(PUNCH_TIMEOUT_MS) { deferred.await() }
+        } finally {
+            senderJob.cancel()
+            punchAckDeferred = null
+        }
+
+        if (peerAddr != null) {
+            activePeerAddress = peerAddr
+            Log.d(TAG, "performHolePunch: succeeded with $peerAddr")
+            return true
+        }
+        Log.w(TAG, "performHolePunch: timed out after ${PUNCH_TIMEOUT_MS}ms")
+        return false
+    }
+
+    private suspend fun performInitiatorHandshake(): Boolean {
+        val secret = pairingSecret ?: return false
+        val ephPub = localEphPub ?: return false
+        val target = activePeerAddress ?: return false
+
+        val helloPacket = buildSignedKeyPacket(PKT_HELLO, ephPub, secret, AAD_HELLO)
+        val deferred = CompletableDeferred<Unit>()
+        helloAckDeferred = deferred
+
+        val retryJob = scope.launch {
+            val deadline = System.currentTimeMillis() + HANDSHAKE_TIMEOUT_MS
+            while (isActive && !deferred.isCompleted && System.currentTimeMillis() < deadline) {
+                sendPacketToPeer(helloPacket)
+                delay(400L)
+            }
+        }
+
+        val ok = try {
+            withTimeoutOrNull(HANDSHAKE_TIMEOUT_MS) { deferred.await() } != null
+        } finally {
+            retryJob.cancel()
+            helloAckDeferred = null
+        }
+        Log.d(TAG, "performInitiatorHandshake: result=$ok target=$target")
+        return ok
+    }
+
+    private fun buildSignedKeyPacket(
+        type: Byte,
+        ephPub: ByteArray,
+        secret: ByteArray,
+        aad: ByteArray
+    ): ByteArray {
+        val sig = identityManager.signEd25519(ephPub)
+        val body = ByteArray(ephPub.size + sig.size).apply {
+            System.arraycopy(ephPub, 0, this, 0, ephPub.size)
+            System.arraycopy(sig, 0, this, ephPub.size, sig.size)
+        }
+        val nonce = ByteArray(NONCE_SIZE).also { random.nextBytes(it) }
+        val encrypted = CallCrypto.aeadEncrypt(secret, nonce, body, aad = aad)
+
+        return ByteArray(3 + NONCE_SIZE + encrypted.size).apply {
+            this[0] = WL_MAGIC_0
+            this[1] = WL_MAGIC_1
+            this[2] = type
+            System.arraycopy(nonce, 0, this, 3, NONCE_SIZE)
+            System.arraycopy(encrypted, 0, this, 3 + NONCE_SIZE, encrypted.size)
+        }
+    }
+
+    private fun handleIncomingPacket(
+        data: ByteArray,
+        sender: InetSocketAddress,
+        fromRelayOverride: Boolean = false
+    ) {
+        if (data.size == 4 && data.contentEquals(RELAY_OK_MAGIC)) {
+            _relayConnected.value = true
+            return
+        }
+        if (data.size < 3 || data[0] != WL_MAGIC_0 || data[1] != WL_MAGIC_1) return
+        val fromRelay = fromRelayOverride || (relaySocketAddr != null && sender == relaySocketAddr)
+        if (fromRelay) {
+            _relayConnected.value = true
+        }
+        when (data[2]) {
+            PKT_PUNCH -> handlePunch(data, sender)
+            PKT_HELLO -> handleHello(data, sender, fromRelay)
+            PKT_HELLO_ACK -> handleHelloAck(data, sender)
+            PKT_CONTROL -> handleControlPacket(data, sender)
+            PKT_AUDIO -> handleAudioPacket(data, sender)
+        }
+    }
+
+    private fun handlePunch(data: ByteArray, sender: InetSocketAddress) {
+        val expectedTag = punchTag ?: return
+        if (data.size != 3 + expectedTag.size) return
+        val rxTag = data.copyOfRange(3, data.size)
+        if (!rxTag.contentEquals(expectedTag)) return
+
+        val currentState = _state.value
+        if (currentState == CallConnectionState.IDLE ||
+            currentState == CallConnectionState.DISCOVERING ||
+            currentState == CallConnectionState.PUNCHING
+        ) {
+            activePeerAddress = sender
+            punchAckDeferred?.complete(sender)
+            val now = System.currentTimeMillis()
+            val prev = lastPunchEchoMs.get()
+            if (now - prev >= PUNCH_INTERVAL_MS && lastPunchEchoMs.compareAndSet(prev, now)) {
+                val punchPacket = ByteArray(3 + expectedTag.size).apply {
+                    this[0] = WL_MAGIC_0
+                    this[1] = WL_MAGIC_1
+                    this[2] = PKT_PUNCH
+                    System.arraycopy(expectedTag, 0, this, 3, expectedTag.size)
+                }
+                scope.launch {
+                    router.send(punchPacket, sender)
+                }
+            }
+        }
+        Log.d(TAG, "handlePunch: valid punch from $sender (state=$currentState)")
+    }
+
+    private fun handleHello(data: ByteArray, sender: InetSocketAddress, fromRelay: Boolean) {
+        val peer = currentPeer ?: return
+        val secret = pairingSecret ?: return
+        val priv = localEphPriv ?: return
+        val myEphPub = localEphPub ?: return
+
+        val peerEphPub = parseSignedKeyPacket(data, secret, peer.ed25519Pub, AAD_HELLO) ?: run {
+            Log.w(TAG, "handleHello: invalid signed key packet from $sender")
+            return
+        }
+        _isUsingRelay.value = fromRelay
+        activePeerAddress = sender
+        punchAckDeferred?.complete(sender)
+
+        val shared = CallCrypto.computeSharedSecret(priv, peerEphPub)
+        sessionKeys = CallCrypto.deriveSessionKeys(shared, secret, isInitiator = false)
+        Log.d(TAG, "handleHello: session keys derived as responder (fromRelay=$fromRelay), sending HELLO_ACK to $sender")
+
+        val ackPacket = buildSignedKeyPacket(PKT_HELLO_ACK, myEphPub, secret, AAD_HELLO_ACK)
+        scope.launch {
+            sendPacketToPeer(ackPacket)
+        }
+    }
+
+    private fun handleHelloAck(data: ByteArray, sender: InetSocketAddress) {
+        val peer = currentPeer ?: return
+        val secret = pairingSecret ?: return
+        val priv = localEphPriv ?: return
+
+        val peerEphPub = parseSignedKeyPacket(data, secret, peer.ed25519Pub, AAD_HELLO_ACK) ?: run {
+            Log.w(TAG, "handleHelloAck: invalid signed key packet from $sender")
+            return
+        }
+        activePeerAddress = sender
+        punchAckDeferred?.complete(sender)
+
+        val shared = CallCrypto.computeSharedSecret(priv, peerEphPub)
+        sessionKeys = CallCrypto.deriveSessionKeys(shared, secret, isInitiator = true)
+        helloAckDeferred?.complete(Unit)
+        Log.d(TAG, "handleHelloAck: session keys derived as initiator from $sender")
+    }
+
+    private fun parseSignedKeyPacket(
+        data: ByteArray,
+        secret: ByteArray,
+        peerEdPub: ByteArray,
+        aad: ByteArray
+    ): ByteArray? {
+        if (data.size < 3 + NONCE_SIZE + 16) return null
+        val nonce = data.copyOfRange(3, 3 + NONCE_SIZE)
+        val ciphertext = data.copyOfRange(3 + NONCE_SIZE, data.size)
+        val plaintext = CallCrypto.aeadDecrypt(secret, nonce, ciphertext, aad = aad) ?: return null
+        if (plaintext.size != 32 + 64) return null
+
+        val peerEphPub = plaintext.copyOfRange(0, 32)
+        val sig = plaintext.copyOfRange(32, 96)
+        if (!CallCrypto.verifyEd25519(peerEdPub, peerEphPub, sig)) return null
+        return peerEphPub
+    }
+
+    private fun handleControlPacket(data: ByteArray, sender: InetSocketAddress) {
+        val keys = sessionKeys ?: return
+        if (data.size < SESSION_HEADER_SIZE + 17) return
+
+        val header = data.copyOfRange(0, SESSION_HEADER_SIZE)
+        val rxSessionId = data.copyOfRange(3, 11)
+        if (!rxSessionId.contentEquals(keys.sessionId)) return
+
+        val seq = readLongBE(data, 11)
+        if (!rxControlWindow.isAcceptable(seq)) return
+
+        val ciphertext = data.copyOfRange(SESSION_HEADER_SIZE, data.size)
+        val nonce = CallCrypto.buildNonce(PKT_CONTROL, seq)
+        val plaintext = CallCrypto.aeadDecrypt(keys.rxKey, nonce, ciphertext, aad = header) ?: return
+
+        if (!rxControlWindow.accept(seq)) return
+        if (plaintext.isEmpty()) return
+        activePeerAddress = sender
+
+        when (plaintext[0]) {
+            CTRL_RING -> {
+                if (_state.value != CallConnectionState.RINGING_IN &&
+                    _state.value != CallConnectionState.CONNECTED
+                ) {
+                    _state.value = CallConnectionState.RINGING_IN
+                    startKeepaliveLoop()
+                    onIncomingRing?.invoke()
+                }
+            }
+            CTRL_ACCEPT -> {
+                if (_state.value == CallConnectionState.RINGING_OUT) {
+                    _state.value = CallConnectionState.CONNECTED
+                    onCallAccepted?.invoke()
+                }
+            }
+            CTRL_REJECT -> {
+                onCallRejected?.invoke()
+                endCallInternal("Call rejected by peer")
+            }
+            CTRL_HANGUP -> {
+                endCallInternal("Peer hung up")
+            }
+            CTRL_KEEPALIVE -> {
+                // NAT keepalive acknowledged implicitly.
+            }
+        }
+    }
+
+    private fun handleAudioPacket(data: ByteArray, sender: InetSocketAddress) {
+        val keys = sessionKeys ?: return
+        if (data.size < SESSION_HEADER_SIZE + 16) return
+
+        val header = data.copyOfRange(0, SESSION_HEADER_SIZE)
+        val rxSessionId = data.copyOfRange(3, 11)
+        if (!rxSessionId.contentEquals(keys.sessionId)) return
+
+        val seq = readLongBE(data, 11)
+        if (!rxAudioWindow.isAcceptable(seq)) return
+
+        val ciphertext = data.copyOfRange(SESSION_HEADER_SIZE, data.size)
+        val nonce = CallCrypto.buildNonce(PKT_AUDIO, seq)
+        val opusFrame = CallCrypto.aeadDecrypt(keys.rxKey, nonce, ciphertext, aad = header) ?: return
+
+        if (!rxAudioWindow.accept(seq)) return
+        activePeerAddress = sender
+        onAudioFrameReceived?.invoke(opusFrame)
+    }
+
+    private suspend fun sendControl(ctrlType: Byte) {
+        val keys = sessionKeys ?: return
+        if (!_isUsingRelay.value && activePeerAddress == null) return
+
+        val seq = txControlSeq.getAndIncrement()
+        val header = buildSessionHeader(PKT_CONTROL, keys.sessionId, seq)
+        val nonce = CallCrypto.buildNonce(PKT_CONTROL, seq)
+        val encrypted = CallCrypto.aeadEncrypt(keys.txKey, nonce, byteArrayOf(ctrlType), aad = header)
+
+        val packet = ByteArray(header.size + encrypted.size)
+        System.arraycopy(header, 0, packet, 0, header.size)
+        System.arraycopy(encrypted, 0, packet, header.size, encrypted.size)
+        sendPacketToPeer(packet)
+    }
+
+    private fun startKeepaliveLoop() {
+        keepaliveJob?.cancel()
+        keepaliveJob = scope.launch {
+            while (isActive) {
+                delay(KEEPALIVE_INTERVAL_MS)
+                val current = _state.value
+                if (current == CallConnectionState.ENDED || current == CallConnectionState.IDLE) {
+                    break
+                }
+                sendControl(CTRL_KEEPALIVE)
+            }
+        }
+    }
+
+    private fun endCallInternal(reason: String) {
+        Log.d(TAG, "endCallInternal: reason=$reason")
+        keepaliveJob?.cancel()
+        if (_state.value != CallConnectionState.ENDED) {
+            _state.value = CallConnectionState.ENDED
+            onCallEnded?.invoke(reason)
+        }
+    }
+
+    private fun buildSessionHeader(type: Byte, sessionId: ByteArray, seq: Long): ByteArray {
+        val buf = ByteBuffer.allocate(SESSION_HEADER_SIZE).order(ByteOrder.BIG_ENDIAN)
+        buf.put(WL_MAGIC_0)
+        buf.put(WL_MAGIC_1)
+        buf.put(type)
+        buf.put(sessionId)
+        buf.putLong(seq)
+        return buf.array()
+    }
+
+    private fun readLongBE(data: ByteArray, offset: Int): Long {
+        return ByteBuffer.wrap(data, offset, 8).order(ByteOrder.BIG_ENDIAN).long
+    }
+
+    override fun close() {
+        val prevMapping = activeUpnpMapping
+        activeUpnpMapping = null
+        if (prevMapping != null) {
+            CoroutineScope(Dispatchers.IO).launch {
+                UpnpPortMapper.removePortMapping(prevMapping)
+            }
+        }
+        stopLanDiscovery()
+        relayRegJob?.cancel()
+        disconnectWebSocketRelay()
+        keepaliveJob?.cancel()
+        idlePinholeJob?.cancel()
+        activeCallJob?.cancel()
+        scope.cancel()
+        router.close()
+        okHttpClient.dispatcher.executorService.shutdown()
+        _state.value = CallConnectionState.ENDED
+    }
+
+    /**
+     * 64-packet sliding replay/stale window. Call [isAcceptable] before AEAD verification
+     * and [accept] only after AEAD verification succeeds.
+     */
+    private class ReplayWindow {
+        private var maxSeq: Long = 0L
+        private var bitmap: Long = 0L
+        private val lock = Any()
+
+        fun reset() = synchronized(lock) {
+            maxSeq = 0L
+            bitmap = 0L
+        }
+
+        fun isAcceptable(seq: Long): Boolean = synchronized(lock) {
+            if (seq <= 0L) return false
+            if (seq > maxSeq) return true
+            val diff = maxSeq - seq
+            if (diff >= 64L) return false
+            return ((bitmap ushr diff.toInt()) and 1L) == 0L
+        }
+
+        fun accept(seq: Long): Boolean = synchronized(lock) {
+            if (seq <= 0L) return false
+            if (seq > maxSeq) {
+                val shift = (seq - maxSeq).toInt()
+                bitmap = if (shift >= 64) 1L else (bitmap shl shift) or 1L
+                maxSeq = seq
+                return true
+            }
+            val diff = (maxSeq - seq).toInt()
+            if (diff >= 64) return false
+            val mask = 1L shl diff
+            if ((bitmap and mask) != 0L) return false
+            bitmap = bitmap or mask
+            return true
+        }
+    }
+
+    companion object {
+        private const val TAG = "P2PCallTransport"
+        private const val WL_MAGIC_0 = 'W'.code.toByte()
+        private const val WL_MAGIC_1 = 'L'.code.toByte()
+
+        private const val LAN_DISCOVERY_PORT = 49321
+        private const val LAN_BROADCAST_INTERVAL_MS = 5_000L
+        private const val LAN_ENDPOINT_MAX_AGE_MS = 15_000L
+        private const val IDLE_PINHOLE_KEEPALIVE_INTERVAL_MS = 15_000L
+        private val LAN_MAGIC = "WLLAN".toByteArray(Charsets.US_ASCII)
+
+        private const val PKT_PUNCH: Byte = 0x01
+        private const val PKT_HELLO: Byte = 0x02
+        private const val PKT_HELLO_ACK: Byte = 0x03
+        private const val PKT_CONTROL: Byte = 0x04
+        private const val PKT_AUDIO: Byte = 0x10
+
+        private const val CTRL_RING: Byte = 0x01
+        private const val CTRL_ACCEPT: Byte = 0x02
+        private const val CTRL_REJECT: Byte = 0x03
+        private const val CTRL_HANGUP: Byte = 0x04
+        private const val CTRL_KEEPALIVE: Byte = 0x05
+
+        private const val NONCE_SIZE = 12
+        private const val PUNCH_TAG_SIZE = 8
+        private const val SESSION_HEADER_SIZE = 3 + 8 + 8 // WL + type + sessionId(8) + seq(8)
+
+        private const val PUNCH_INTERVAL_MS = 150L
+        private const val PUNCH_TIMEOUT_MS = 10_000L
+        private const val HANDSHAKE_TIMEOUT_MS = 8_000L
+        private const val KEEPALIVE_INTERVAL_MS = 5_000L
+
+        private val PUNCH_TAG_SALT = "wl-punch-v1".toByteArray(Charsets.UTF_8)
+        private val RELAY_ROOM_SALT = "wl-relay-room-v1".toByteArray(Charsets.UTF_8)
+        private val RELAY_REG_MAGIC = "WLRG".toByteArray(Charsets.US_ASCII)
+        private val RELAY_FWD_MAGIC = "WLFW".toByteArray(Charsets.US_ASCII)
+        private val RELAY_OK_MAGIC = "WLOK".toByteArray(Charsets.US_ASCII)
+        private const val RELAY_DEFAULT_PORT = 51820
+        private const val RELAY_REG_INTERVAL_MS = 15_000L
+        private const val RELAY_ROOM_TOKEN_SIZE = 16
+        private const val RELAY_SLOT_SIZE = 4
+        private const val WS_PING_INTERVAL_SEC = 20L
+        private const val WS_RECONNECT_DELAY_MS = 5_000L
+        private const val WS_CONNECT_WAIT_MS = 5_000L
+        private val WS_RELAY_SENTINEL_ADDR = InetSocketAddress("127.0.0.1", 0)
+        private val AAD_HELLO = "WL_HELLO".toByteArray(Charsets.UTF_8)
+        private val AAD_HELLO_ACK = "WL_HELLO_ACK".toByteArray(Charsets.UTF_8)
+
+        private const val INVITE_PREFIX = "WL-INV:"
+        private val INVITE_AAD = "WL-INV".toByteArray(Charsets.UTF_8)
+        private const val INVITE_B64_FLAGS = Base64.URL_SAFE or Base64.NO_WRAP or Base64.NO_PADDING
+
+        fun createManualInviteToken(endpoint: StunEndpoint, pairingSecret: ByteArray): String {
+            val record = PeerEndpointRecord(
+                publicIp = endpoint.publicIp,
+                publicPort = endpoint.publicPort,
+                localIp = endpoint.localIp,
+                localPort = endpoint.localPort,
+                timestamp = System.currentTimeMillis()
+            )
+            val nonce = ByteArray(NONCE_SIZE).also { SecureRandom().nextBytes(it) }
+            val encrypted = CallCrypto.aeadEncrypt(
+                key32 = pairingSecret,
+                nonce12 = nonce,
+                plaintext = record.toBencodeBytes(),
+                aad = INVITE_AAD
+            )
+            val payload = ByteArray(NONCE_SIZE + encrypted.size)
+            System.arraycopy(nonce, 0, payload, 0, NONCE_SIZE)
+            System.arraycopy(encrypted, 0, payload, NONCE_SIZE, encrypted.size)
+            return INVITE_PREFIX + Base64.encodeToString(payload, INVITE_B64_FLAGS)
+        }
+
+        fun parseManualInviteToken(token: String, pairingSecret: ByteArray): PeerEndpointRecord? {
+            val tokenRegex = Regex("${Regex.escape(INVITE_PREFIX)}[A-Za-z0-9_+/=-]+")
+            val candidates = listOf(
+                token.replace(Regex("[\\r\\n]+"), ""),
+                token.replace(Regex("\\s+"), "")
+            ).distinct()
+
+            for (candidate in candidates) {
+                val extracted = tokenRegex.find(candidate)?.value ?: continue
+                val encoded = extracted.substring(INVITE_PREFIX.length)
+                if (encoded.isEmpty()) continue
+
+                val payload = try {
+                    Base64.decode(encoded, INVITE_B64_FLAGS)
+                } catch (_: IllegalArgumentException) {
+                    continue
+                }
+                if (payload.size < NONCE_SIZE + 16) continue
+
+                val nonce = payload.copyOfRange(0, NONCE_SIZE)
+                val ciphertext = payload.copyOfRange(NONCE_SIZE, payload.size)
+                val plaintext = CallCrypto.aeadDecrypt(
+                    key32 = pairingSecret,
+                    nonce12 = nonce,
+                    ciphertext = ciphertext,
+                    aad = INVITE_AAD
+                ) ?: continue
+
+                val record = PeerEndpointRecord.fromBencodeBytes(plaintext)
+                if (record != null) return record
+            }
+            return null
+        }
+    }
+}

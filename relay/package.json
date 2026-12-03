@@ -1,0 +1,15 @@
+{
+  "name": "whisperline-ws-relay",
+  "version": "1.0.0",
+  "description": "Stateless WebSocket relay for WhisperLine E2EE P2P voice calls",
+  "main": "ws_relay.js",
+  "scripts": {
+    "start": "node ws_relay.js"
+  },
+  "dependencies": {
+    "ws": "^8.18.0"
+  },
+  "engines": {
+    "node": ">=18"
+  }
+}

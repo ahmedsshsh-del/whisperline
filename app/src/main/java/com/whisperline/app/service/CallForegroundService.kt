@@ -1,0 +1,764 @@
+package com.whisperline.app.service
+
+import android.Manifest
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.app.Service
+import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.content.pm.ServiceInfo
+import android.net.ConnectivityManager
+import android.net.Network
+import android.os.Binder
+import android.os.Build
+import android.os.IBinder
+import android.os.PowerManager
+import android.util.Log
+import androidx.core.app.NotificationCompat
+import androidx.core.content.ContextCompat
+import com.whisperline.app.MainActivity
+import com.whisperline.app.audio.RingtonePlayer
+import com.whisperline.app.audio.VoiceEngine
+import com.whisperline.app.crypto.IdentityManager
+import com.whisperline.app.crypto.PairedPeer
+import com.whisperline.app.crypto.PairingPayload
+import com.whisperline.app.network.CallConnectionState
+import com.whisperline.app.network.P2PCallTransport
+import com.whisperline.app.network.StunEndpoint
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+
+data class WhisperUiState(
+    val pairedPeer: PairedPeer? = null,
+    val myQrPayload: String = "",
+    val safetyNumber: String? = null,
+    val stunEndpoint: StunEndpoint? = null,
+    val dhtStatus: String = "Idle",
+    val manualInviteToken: String? = null,
+    val callState: CallConnectionState = CallConnectionState.IDLE,
+    val isMuted: Boolean = false,
+    val isSpeakerOn: Boolean = false,
+    val callDurationSec: Long = 0L,
+    val packetsSent: Long = 0L,
+    val packetsRx: Long = 0L,
+    val relayAddress: String = "",
+    val relayConnected: Boolean = false,
+    val isUsingRelay: Boolean = false,
+    val errorMessage: String? = null
+)
+
+object CallServiceHolder {
+    private val _service = MutableStateFlow<CallForegroundService?>(null)
+    val service: StateFlow<CallForegroundService?> = _service.asStateFlow()
+
+    private val _uiState = MutableStateFlow(WhisperUiState())
+    val uiState: StateFlow<WhisperUiState> = _uiState.asStateFlow()
+
+    internal fun attach(instance: CallForegroundService) {
+        _service.value = instance
+    }
+
+    internal fun detach(instance: CallForegroundService) {
+        if (_service.value === instance) {
+            _service.value = null
+        }
+    }
+
+    internal fun publish(state: WhisperUiState) {
+        _uiState.value = state
+    }
+}
+
+class CallForegroundService : Service() {
+
+    inner class LocalBinder : Binder() {
+        fun getService(): CallForegroundService = this@CallForegroundService
+    }
+
+    private val binder = LocalBinder()
+    private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+
+    private lateinit var identityManager: IdentityManager
+    private lateinit var transport: P2PCallTransport
+    private lateinit var voiceEngine: VoiceEngine
+    private lateinit var ringtonePlayer: RingtonePlayer
+    private lateinit var notificationManager: NotificationManager
+    private var wakeLock: PowerManager.WakeLock? = null
+
+    private val _uiState = MutableStateFlow(WhisperUiState())
+    val uiState: StateFlow<WhisperUiState> = _uiState.asStateFlow()
+
+    private var presenceLoopJob: Job? = null
+    private var presenceRefreshJob: Job? = null
+    private var networkChangeJob: Job? = null
+    private var outgoingCallJob: Job? = null
+    private var callTimerJob: Job? = null
+    private var resetEndedJob: Job? = null
+
+    private var connectivityManager: ConnectivityManager? = null
+
+    @Volatile
+    private var lastActiveNetwork: Network? = null
+
+    @Volatile
+    private var isBackgroundListening: Boolean = false
+
+    private val networkCallback = object : ConnectivityManager.NetworkCallback() {
+        override fun onAvailable(network: Network) {
+            if (network == lastActiveNetwork) return
+            lastActiveNetwork = network
+            Log.d(TAG, "NetworkCallback.onAvailable: network=$network")
+            scheduleNetworkChangeRefresh()
+        }
+
+        override fun onLost(network: Network) {
+            if (network == lastActiveNetwork) {
+                lastActiveNetwork = null
+                Log.d(TAG, "NetworkCallback.onLost: network=$network")
+                scheduleNetworkChangeRefresh()
+            }
+        }
+    }
+
+    override fun onCreate() {
+        super.onCreate()
+        notificationManager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        createNotificationChannels()
+
+        val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
+        wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "WhisperLine::CallWakeLock")
+
+        identityManager = IdentityManager(this)
+        ringtonePlayer = RingtonePlayer(this)
+        voiceEngine = VoiceEngine(this) { err ->
+            updateUiState { it.copy(errorMessage = err) }
+        }
+
+        initTransport()
+        reloadIdentityState()
+        CallServiceHolder.attach(this)
+
+        connectivityManager = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+        lastActiveNetwork = connectivityManager?.activeNetwork
+        try {
+            connectivityManager?.registerDefaultNetworkCallback(networkCallback)
+        } catch (e: Exception) {
+            Log.w(TAG, "Failed to register default network callback: ${e.message}")
+        }
+
+        startForegroundCompat(buildReadyNotification(), includeMic = false)
+
+        if (_uiState.value.pairedPeer != null) {
+            startPresenceLoop()
+        }
+    }
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        when (intent?.action) {
+            ACTION_ACCEPT_CALL -> acceptIncomingCall()
+            ACTION_REJECT_CALL -> rejectIncomingCall()
+            ACTION_HANGUP_CALL -> hangup()
+        }
+        return START_STICKY
+    }
+
+    override fun onBind(intent: Intent?): IBinder = binder
+
+    override fun onDestroy() {
+        try {
+            connectivityManager?.unregisterNetworkCallback(networkCallback)
+        } catch (_: Exception) {
+        }
+        presenceLoopJob?.cancel()
+        presenceRefreshJob?.cancel()
+        networkChangeJob?.cancel()
+        outgoingCallJob?.cancel()
+        callTimerJob?.cancel()
+        resetEndedJob?.cancel()
+        ringtonePlayer.stopAll()
+        voiceEngine.stop()
+        transport.close()
+        releaseWakeLock()
+        serviceScope.cancel()
+        CallServiceHolder.detach(this)
+        super.onDestroy()
+    }
+
+    private fun initTransport() {
+        transport = P2PCallTransport(identityManager, this).apply {
+            onAudioFrameReceived = { opusFrame ->
+                voiceEngine.onIncomingOpusFrame(opusFrame)
+                updateUiState { it.copy(packetsRx = it.packetsRx + 1L) }
+            }
+            onIncomingRing = {
+                Log.d(TAG, "onIncomingRing: incoming call from ${_uiState.value.pairedPeer?.label}")
+                isBackgroundListening = false
+                updateUiState {
+                    it.copy(
+                        callState = CallConnectionState.RINGING_IN,
+                        callDurationSec = 0L,
+                        packetsSent = 0L,
+                        packetsRx = 0L,
+                        errorMessage = null
+                    )
+                }
+                ringtonePlayer.startIncomingRingtone()
+                showIncomingCallNotification()
+            }
+            onCallAccepted = {
+                Log.d(TAG, "onCallAccepted: partner accepted call")
+                startActiveCallAudio()
+            }
+            onCallRejected = {
+                Log.d(TAG, "onCallRejected: partner declined call")
+                updateUiState { it.copy(errorMessage = "Call declined by partner.") }
+            }
+            onCallEnded = { reason ->
+                Log.d(TAG, "onCallEnded: reason=$reason")
+                handleCallEnded(reason)
+            }
+        }
+
+        serviceScope.launch {
+            transport.state.collect { connState ->
+                if (isBackgroundListening &&
+                    (connState == CallConnectionState.DISCOVERING || connState == CallConnectionState.PUNCHING)
+                ) {
+                    return@collect
+                }
+                updateUiState { it.copy(callState = connState) }
+                when (connState) {
+                    CallConnectionState.RINGING_OUT -> ringtonePlayer.startOutgoingRingback()
+                    CallConnectionState.CONNECTED -> {
+                        ringtonePlayer.stopAll()
+                        notificationManager.cancel(NOTIFICATION_ID_INCOMING)
+                        startActiveCallAudio()
+                    }
+                    CallConnectionState.ENDED,
+                    CallConnectionState.IDLE -> ringtonePlayer.stopAll()
+                    else -> Unit
+                }
+            }
+        }
+
+        serviceScope.launch {
+            transport.relayConnected.collect { connected ->
+                updateUiState { it.copy(relayConnected = connected) }
+            }
+        }
+
+        serviceScope.launch {
+            transport.isUsingRelay.collect { usingRelay ->
+                updateUiState { it.copy(isUsingRelay = usingRelay) }
+            }
+        }
+    }
+
+    private fun reloadIdentityState() {
+        val peer = identityManager.getPairedPeer()
+        val qr = identityManager.getMyQrPayload()
+        val safety = peer?.let { identityManager.getSafetyNumber(it) }
+        val savedRelay = identityManager.getRelayAddress().orEmpty()
+        transport.setRelayAddress(savedRelay.ifBlank { null })
+        updateUiState {
+            it.copy(
+                pairedPeer = peer,
+                myQrPayload = qr,
+                safetyNumber = safety,
+                relayAddress = savedRelay,
+                dhtStatus = if (peer != null) "Paired • Checking network..." else "Unpaired",
+                errorMessage = null
+            )
+        }
+    }
+
+    fun pairWithQr(qrText: String): Boolean {
+        val peer = PairingPayload.decode(qrText) ?: run {
+            Log.w(TAG, "pairWithQr: invalid QR payload")
+            return false
+        }
+        Log.d(TAG, "pairWithQr: paired with ${peer.label}")
+        updateUiState { it.copy(errorMessage = null) }
+        identityManager.savePairedPeer(peer)
+        reloadIdentityState()
+        startPresenceLoop()
+        return true
+    }
+
+    fun unpair() {
+        Log.d(TAG, "unpair: clearing paired peer")
+        presenceLoopJob?.cancel()
+        presenceRefreshJob?.cancel()
+        if (_uiState.value.callState != CallConnectionState.IDLE &&
+            _uiState.value.callState != CallConnectionState.ENDED
+        ) {
+            hangup()
+        }
+        transport.stopLanDiscovery()
+        identityManager.clearPairedPeer()
+        isBackgroundListening = false
+        updateUiState {
+            it.copy(
+                pairedPeer = null,
+                safetyNumber = null,
+                manualInviteToken = null,
+                dhtStatus = "Unpaired",
+                callState = CallConnectionState.IDLE,
+                errorMessage = null
+            )
+        }
+    }
+
+    fun refreshPresence() {
+        val peer = _uiState.value.pairedPeer ?: return
+        val currentCall = _uiState.value.callState
+        if (currentCall != CallConnectionState.IDLE && currentCall != CallConnectionState.ENDED) return
+
+        presenceRefreshJob?.cancel()
+        presenceRefreshJob = serviceScope.launch {
+            Log.d(TAG, "refreshPresence: starting STUN discovery for peer=${peer.label}")
+            updateUiState {
+                it.copy(
+                    dhtStatus = "Discovering STUN endpoint...",
+                    errorMessage = null
+                )
+            }
+            val endpoint = transport.discoverLocalEndpoint()
+            updateUiState {
+                it.copy(
+                    stunEndpoint = endpoint,
+                    dhtStatus = if (endpoint != null) {
+                        "STUN ${endpoint.publicIp}:${endpoint.publicPort} • Publishing DHT..."
+                    } else {
+                        "STUN failed • Check network"
+                    }
+                )
+            }
+            if (endpoint != null) {
+                Log.d(TAG, "refreshPresence: STUN=${endpoint.publicIp}:${endpoint.publicPort}, publishing DHT")
+                isBackgroundListening = true
+                val ok = transport.startListeningForCall(peer, endpoint = endpoint)
+                Log.d(TAG, "refreshPresence: DHT publish result=$ok")
+                updateUiState {
+                    it.copy(
+                        dhtStatus = if (ok) {
+                            when {
+                                endpoint.upnpOpen ->
+                                    "DHT Active (UPnP Open) • ${endpoint.publicIp}:${endpoint.publicPort}"
+                                endpoint.isSymmetricNat ->
+                                    "DHT Active (Symmetric CGNAT) • ${endpoint.publicIp}:${endpoint.publicPort}"
+                                else ->
+                                    "DHT Active • Listening (${endpoint.publicIp}:${endpoint.publicPort})"
+                            }
+                        } else {
+                            "LAN Only • DHT publish failed"
+                        }
+                    )
+                }
+            } else {
+                Log.w(TAG, "refreshPresence: STUN failed, starting LAN-only listening")
+                isBackgroundListening = true
+                transport.startListeningForCall(peer, endpoint = null)
+            }
+        }
+    }
+
+    fun startCall() {
+        val peer = _uiState.value.pairedPeer ?: run {
+            updateUiState { it.copy(errorMessage = "Pair with a partner first.") }
+            return
+        }
+        Log.d(TAG, "startCall: initiating call to ${peer.label}")
+        outgoingCallJob?.cancel()
+        resetEndedJob?.cancel()
+        presenceRefreshJob?.cancel()
+        isBackgroundListening = false
+        updateUiState {
+            it.copy(
+                callState = CallConnectionState.DISCOVERING,
+                callDurationSec = 0L,
+                packetsSent = 0L,
+                packetsRx = 0L,
+                errorMessage = null
+            )
+        }
+        outgoingCallJob = serviceScope.launch {
+            try {
+                val ok = transport.startOutgoingCall(peer)
+                if (!ok && _uiState.value.errorMessage == null) {
+                    updateUiState { it.copy(errorMessage = "Unable to reach partner.") }
+                }
+            } catch (e: CancellationException) {
+                throw e
+            }
+        }
+    }
+
+    fun startCallWithManualToken(token: String) {
+        val peer = _uiState.value.pairedPeer ?: run {
+            updateUiState { it.copy(errorMessage = "Pair with a partner first.") }
+            return
+        }
+        val secret = identityManager.derivePairingSecret(peer)
+        val endpoint = transport.parseManualInviteToken(token, secret)
+        if (endpoint == null) {
+            Log.w(TAG, "startCallWithManualToken: invalid or mismatched invite token")
+            updateUiState { it.copy(errorMessage = "Invalid or mismatched invite token.") }
+            return
+        }
+        Log.d(TAG, "startCallWithManualToken: calling ${peer.label} at ${endpoint.publicIp}:${endpoint.publicPort}")
+        outgoingCallJob?.cancel()
+        resetEndedJob?.cancel()
+        presenceRefreshJob?.cancel()
+        isBackgroundListening = false
+        updateUiState {
+            it.copy(
+                callState = CallConnectionState.DISCOVERING,
+                callDurationSec = 0L,
+                packetsSent = 0L,
+                packetsRx = 0L,
+                errorMessage = null
+            )
+        }
+        outgoingCallJob = serviceScope.launch {
+            try {
+                val ok = transport.startOutgoingCall(peer, manualPeerEndpoint = endpoint)
+                if (!ok && _uiState.value.errorMessage == null) {
+                    updateUiState { it.copy(errorMessage = "Manual invite connection failed.") }
+                }
+            } catch (e: CancellationException) {
+                throw e
+            }
+        }
+    }
+
+    fun generateManualInvite() {
+        val peer = _uiState.value.pairedPeer ?: run {
+            updateUiState { it.copy(errorMessage = "Pair with a partner first.") }
+            return
+        }
+        serviceScope.launch {
+            updateUiState {
+                it.copy(
+                    dhtStatus = "Generating manual invite...",
+                    errorMessage = null
+                )
+            }
+            val endpoint = transport.discoverLocalEndpoint() ?: _uiState.value.stunEndpoint
+            if (endpoint == null) {
+                updateUiState {
+                    it.copy(
+                        errorMessage = "Cannot generate invite: STUN discovery failed.",
+                        dhtStatus = "STUN unreachable"
+                    )
+                }
+                return@launch
+            }
+            val secret = identityManager.derivePairingSecret(peer)
+            val token = transport.createManualInviteToken(endpoint, secret)
+            updateUiState {
+                it.copy(
+                    stunEndpoint = endpoint,
+                    manualInviteToken = token,
+                    dhtStatus = "Manual invite ready"
+                )
+            }
+            isBackgroundListening = true
+            transport.startListeningForCall(peer, endpoint = endpoint)
+        }
+    }
+
+    fun acceptIncomingCall() {
+        Log.d(TAG, "acceptIncomingCall")
+        ringtonePlayer.stopAll()
+        notificationManager.cancel(NOTIFICATION_ID_INCOMING)
+        isBackgroundListening = false
+        serviceScope.launch {
+            transport.acceptCall()
+            startActiveCallAudio()
+        }
+    }
+
+    fun rejectIncomingCall() {
+        Log.d(TAG, "rejectIncomingCall")
+        ringtonePlayer.stopAll()
+        notificationManager.cancel(NOTIFICATION_ID_INCOMING)
+        isBackgroundListening = false
+        serviceScope.launch {
+            transport.rejectCall()
+        }
+    }
+
+    fun hangup() {
+        Log.d(TAG, "hangup")
+        outgoingCallJob?.cancel()
+        outgoingCallJob = null
+        ringtonePlayer.stopAll()
+        notificationManager.cancel(NOTIFICATION_ID_INCOMING)
+        isBackgroundListening = false
+        serviceScope.launch {
+            transport.hangup()
+        }
+        stopActiveCallAudio()
+    }
+
+    fun toggleMute() {
+        val next = !_uiState.value.isMuted
+        voiceEngine.setMuted(next)
+        updateUiState { it.copy(isMuted = next) }
+    }
+
+    fun toggleSpeaker() {
+        val next = !_uiState.value.isSpeakerOn
+        voiceEngine.setSpeakerphone(next)
+        updateUiState { it.copy(isSpeakerOn = next) }
+    }
+
+    fun clearError() {
+        updateUiState { it.copy(errorMessage = null) }
+    }
+
+    fun updateRelayAddress(address: String) {
+        val cleaned = address.trim()
+        identityManager.setRelayAddress(cleaned.ifEmpty { null })
+        transport.setRelayAddress(cleaned.ifEmpty { null })
+        updateUiState {
+            it.copy(
+                relayAddress = cleaned,
+                relayConnected = false
+            )
+        }
+    }
+
+    private fun scheduleNetworkChangeRefresh() {
+        networkChangeJob?.cancel()
+        networkChangeJob = serviceScope.launch {
+            delay(1000L)
+            Log.d(TAG, "scheduleNetworkChangeRefresh: network settled, rebinding transport and refreshing presence")
+            transport.onNetworkChanged()
+            if (_uiState.value.pairedPeer != null) {
+                refreshPresence()
+            }
+        }
+    }
+
+    private fun startPresenceLoop() {
+        presenceLoopJob?.cancel()
+        presenceLoopJob = serviceScope.launch {
+            while (isActive) {
+                val peer = _uiState.value.pairedPeer
+                val state = _uiState.value.callState
+                if (peer != null && (state == CallConnectionState.IDLE || state == CallConnectionState.ENDED)) {
+                    refreshPresence()
+                }
+                delay(PRESENCE_REFRESH_INTERVAL_MS)
+            }
+        }
+    }
+
+    private fun startActiveCallAudio() {
+        if (callTimerJob?.isActive == true) return
+        acquireWakeLock()
+        startForegroundCompat(buildReadyNotification(), includeMic = hasRecordAudioPermission())
+
+        voiceEngine.setMuted(_uiState.value.isMuted)
+        voiceEngine.setSpeakerphone(_uiState.value.isSpeakerOn)
+        voiceEngine.start { opusFrame ->
+            serviceScope.launch(Dispatchers.IO) {
+                transport.sendAudioFrame(opusFrame)
+            }
+            updateUiState { it.copy(packetsSent = it.packetsSent + 1L) }
+        }
+
+        callTimerJob = serviceScope.launch {
+            while (isActive && _uiState.value.callState == CallConnectionState.CONNECTED) {
+                delay(1000L)
+                updateUiState { it.copy(callDurationSec = it.callDurationSec + 1L) }
+            }
+        }
+    }
+
+    private fun stopActiveCallAudio() {
+        callTimerJob?.cancel()
+        callTimerJob = null
+        voiceEngine.stop()
+        releaseWakeLock()
+        startForegroundCompat(buildReadyNotification(), includeMic = false)
+    }
+
+    private fun handleCallEnded(reason: String) {
+        notificationManager.cancel(NOTIFICATION_ID_INCOMING)
+        stopActiveCallAudio()
+        isBackgroundListening = false
+        updateUiState {
+            it.copy(
+                callState = CallConnectionState.ENDED,
+                isMuted = false,
+                errorMessage = if (reason == "Call ended" || reason == "Call rejected") null else reason
+            )
+        }
+        resetEndedJob?.cancel()
+        resetEndedJob = serviceScope.launch {
+            delay(2000L)
+            if (_uiState.value.callState == CallConnectionState.ENDED) {
+                updateUiState { it.copy(callState = CallConnectionState.IDLE, callDurationSec = 0L) }
+                if (_uiState.value.pairedPeer != null) {
+                    refreshPresence()
+                }
+            }
+        }
+    }
+
+    private fun updateUiState(transform: (WhisperUiState) -> WhisperUiState) {
+        _uiState.update { current ->
+            transform(current).also { CallServiceHolder.publish(it) }
+        }
+    }
+
+    private fun hasRecordAudioPermission(): Boolean {
+        return ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) ==
+            PackageManager.PERMISSION_GRANTED
+    }
+
+    private fun acquireWakeLock() {
+        try {
+            if (wakeLock?.isHeld == false) {
+                wakeLock?.acquire(60 * 60 * 1000L)
+            }
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun releaseWakeLock() {
+        try {
+            if (wakeLock?.isHeld == true) {
+                wakeLock?.release()
+            }
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun startForegroundCompat(notification: Notification, includeMic: Boolean) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val type = if (includeMic && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+            } else {
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
+            }
+            startForeground(NOTIFICATION_ID_READY, notification, type)
+        } else {
+            startForeground(NOTIFICATION_ID_READY, notification)
+        }
+    }
+
+    private fun createNotificationChannels() {
+        val readyChannel = NotificationChannel(
+            CHANNEL_READY,
+            "WhisperLine Status",
+            NotificationManager.IMPORTANCE_LOW
+        ).apply {
+            description = "Persistent status for direct P2P call readiness"
+            setShowBadge(false)
+        }
+
+        val incomingChannel = NotificationChannel(
+            CHANNEL_INCOMING,
+            "Incoming Calls",
+            NotificationManager.IMPORTANCE_HIGH
+        ).apply {
+            description = "High-priority alerts for incoming WhisperLine calls"
+            setSound(null, null)
+            enableVibration(true)
+        }
+
+        notificationManager.createNotificationChannel(readyChannel)
+        notificationManager.createNotificationChannel(incomingChannel)
+    }
+
+    private fun buildReadyNotification(): Notification {
+        val openIntent = PendingIntent.getActivity(
+            this,
+            0,
+            Intent(this, MainActivity::class.java).apply {
+                flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+            },
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+
+        return NotificationCompat.Builder(this, CHANNEL_READY)
+            .setSmallIcon(android.R.drawable.ic_menu_call)
+            .setContentTitle("WhisperLine — Direct P2P Ready")
+            .setContentText(_uiState.value.pairedPeer?.let { "Paired with ${it.label}" } ?: "No partner paired")
+            .setOngoing(true)
+            .setPriority(NotificationCompat.PRIORITY_LOW)
+            .setContentIntent(openIntent)
+            .build()
+    }
+
+    private fun showIncomingCallNotification() {
+        val openIntent = PendingIntent.getActivity(
+            this,
+            1,
+            Intent(this, MainActivity::class.java).apply {
+                flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+            },
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+        val acceptIntent = PendingIntent.getService(
+            this,
+            2,
+            Intent(this, CallForegroundService::class.java).setAction(ACTION_ACCEPT_CALL),
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+        val rejectIntent = PendingIntent.getService(
+            this,
+            3,
+            Intent(this, CallForegroundService::class.java).setAction(ACTION_REJECT_CALL),
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+
+        val peerName = _uiState.value.pairedPeer?.label ?: "Paired Partner"
+        val notification = NotificationCompat.Builder(this, CHANNEL_INCOMING)
+            .setSmallIcon(android.R.drawable.sym_call_incoming)
+            .setContentTitle("Incoming WhisperLine Call")
+            .setContentText("$peerName • Direct E2EE P2P")
+            .setPriority(NotificationCompat.PRIORITY_HIGH)
+            .setCategory(NotificationCompat.CATEGORY_CALL)
+            .setSilent(true)
+            .setAutoCancel(true)
+            .setFullScreenIntent(openIntent, true)
+            .setContentIntent(openIntent)
+            .addAction(android.R.drawable.ic_menu_call, "Accept", acceptIntent)
+            .addAction(android.R.drawable.ic_menu_close_clear_cancel, "Reject", rejectIntent)
+            .build()
+
+        notificationManager.notify(NOTIFICATION_ID_INCOMING, notification)
+    }
+
+    companion object {
+        private const val TAG = "CallForegroundService"
+        private const val CHANNEL_READY = "whisperline_ready"
+        private const val CHANNEL_INCOMING = "whisperline_incoming"
+        private const val NOTIFICATION_ID_READY = 1001
+        private const val NOTIFICATION_ID_INCOMING = 1002
+        private const val PRESENCE_REFRESH_INTERVAL_MS = 90_000L
+
+        const val ACTION_ACCEPT_CALL = "com.whisperline.app.ACTION_ACCEPT_CALL"
+        const val ACTION_REJECT_CALL = "com.whisperline.app.ACTION_REJECT_CALL"
+        const val ACTION_HANGUP_CALL = "com.whisperline.app.ACTION_HANGUP_CALL"
+    }
+}
