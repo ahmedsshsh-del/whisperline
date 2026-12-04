@@ -19,6 +19,7 @@ import androidx.core.content.ContextCompat
 import io.github.jaredmdobson.concentus.OpusApplication
 import io.github.jaredmdobson.concentus.OpusDecoder
 import io.github.jaredmdobson.concentus.OpusEncoder
+import io.github.jaredmdobson.concentus.OpusSignal
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
@@ -73,6 +74,7 @@ class VoiceEngine(
                 useInbandFEC = true
                 packetLossPercent = PACKET_LOSS_PERCENT
                 complexity = COMPLEXITY
+                signalType = OpusSignal.OPUS_SIGNAL_VOICE
             }
             val opusDecoder = OpusDecoder(SAMPLE_RATE, CHANNELS)
 
@@ -272,14 +274,14 @@ class VoiceEngine(
             SAMPLE_RATE,
             AudioFormat.CHANNEL_IN_MONO,
             AudioFormat.ENCODING_PCM_16BIT
-        ).coerceAtLeast(FRAME_SIZE_BYTES * 4)
+        ).coerceAtLeast(FRAME_SIZE_BYTES * 2)
 
         return AudioRecord(
             MediaRecorder.AudioSource.VOICE_COMMUNICATION,
             SAMPLE_RATE,
             AudioFormat.CHANNEL_IN_MONO,
             AudioFormat.ENCODING_PCM_16BIT,
-            minRecBytes * 2
+            minRecBytes
         )
     }
 
@@ -288,7 +290,7 @@ class VoiceEngine(
             SAMPLE_RATE,
             AudioFormat.CHANNEL_OUT_MONO,
             AudioFormat.ENCODING_PCM_16BIT
-        ).coerceAtLeast(FRAME_SIZE_BYTES * 4)
+        ).coerceAtLeast(FRAME_SIZE_BYTES * 2)
 
         return AudioTrack.Builder()
             .setAudioAttributes(
@@ -304,7 +306,7 @@ class VoiceEngine(
                     .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
                     .build()
             )
-            .setBufferSizeInBytes(minTrackBytes * 2)
+            .setBufferSizeInBytes(minTrackBytes)
             .setTransferMode(AudioTrack.MODE_STREAM)
             .setPerformanceMode(AudioTrack.PERFORMANCE_MODE_LOW_LATENCY)
             .build()
@@ -440,7 +442,7 @@ class VoiceEngine(
         const val FRAME_SIZE_BYTES = FRAME_SAMPLES * 2
         const val BITRATE_BPS = 16000
         const val PACKET_LOSS_PERCENT = 5
-        const val COMPLEXITY = 5
+        const val COMPLEXITY = 2
         private const val MAX_OPUS_PACKET_BYTES = 1275
         private const val MAX_RECORD_RETRIES = 3
         private const val RECORD_RECOVERY_BACKOFF_MS = 150L

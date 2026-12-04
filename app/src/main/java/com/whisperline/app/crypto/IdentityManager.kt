@@ -105,6 +105,19 @@ class IdentityManager(context: Context) {
     }
 
     /**
+     * Updates the stored paired peer's label (trimmed, max 32 chars, non-blank)
+     * and returns the updated [PairedPeer], or `null` if no peer is paired or [newLabel] is blank.
+     */
+    fun updatePeerLabel(newLabel: String): PairedPeer? {
+        val cleaned = newLabel.trim().take(32)
+        if (cleaned.isEmpty()) return null
+        val current = getPairedPeer() ?: return null
+        val updated = current.copy(label = cleaned)
+        prefs.edit().putString(KEY_PEER_LABEL, cleaned).apply()
+        return updated
+    }
+
+    /**
      * Removes the currently paired peer.
      */
     fun clearPairedPeer() {

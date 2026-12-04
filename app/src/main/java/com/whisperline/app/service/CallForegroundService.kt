@@ -43,6 +43,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import java.util.concurrent.atomic.AtomicBoolean
 
 data class WhisperUiState(
     val pairedPeer: PairedPeer? = null,
@@ -112,6 +113,7 @@ class CallForegroundService : Service() {
     private var resetEndedJob: Job? = null
     private var audioSendJob: Job? = null
     private var audioSendChannel: Channel<ByteArray>? = null
+    private val activeAudioStarted = AtomicBoolean(false)
 
     private var connectivityManager: ConnectivityManager? = null
 
@@ -223,12 +225,12 @@ class CallForegroundService : Service() {
                         errorMessage = null
                     )
                 }
+                val peerLabel = _uiState.value.pairedPeer?.label ?: "Paired Partner"
                 ringtonePlayer.startIncomingRingtone()
-                showIncomingCallNotification()
+                showIncomingCallNotification(peerLabel)
             }
             onCallAccepted = {
                 Log.d(TAG, "onCallAccepted: partner accepted call")
-                startActiveCallAudio()
             }
             onCallRejected = {
                 Log.d(TAG, "onCallRejected: partner declined call")
@@ -330,14 +332,24 @@ class CallForegroundService : Service() {
         }
     }
 
-    fun refreshPresence() {
+    fun refreshPresence(forceFull: Boolean = false) {
         val peer = _uiState.value.pairedPeer ?: return
         val currentCall = _uiState.value.callState
         if (currentCall != CallConnectionState.IDLE && currentCall != CallConnectionState.ENDED) return
 
         presenceRefreshJob?.cancel()
         presenceRefreshJob = serviceScope.launch {
-            Log.d(TAG, "refreshPresence: starting STUN discovery for peer=${peer.label}")
+            if (!forceFull && transport.relayConnected.value) {
+                Log.d(TAG, "refreshPresence: relay connected on periodic tick, skipping STUN/UPnP/DHT")
+                updateUiState {
+                    it.copy(
+                        dhtStatus = "Relay Connected • Standby",
+                        errorMessage = null
+                    )
+                }
+                return@launch
+            }
+            Log.d(TAG, "refreshPresence: starting STUN discovery for peer=${peer.label} (forceFull=$forceFull)")
             updateUiState {
                 it.copy(
                     dhtStatus = "Discovering STUN endpoint...",
@@ -358,7 +370,7 @@ class CallForegroundService : Service() {
             if (endpoint != null) {
                 Log.d(TAG, "refreshPresence: STUN=${endpoint.publicIp}:${endpoint.publicPort}, publishing DHT")
                 isBackgroundListening = true
-                val ok = transport.startListeningForCall(peer, endpoint = endpoint)
+                val ok = transport.startListeningForCall(peer, endpoint = endpoint, fetchPeerOnIdle = false)
                 Log.d(TAG, "refreshPresence: DHT publish result=$ok")
                 updateUiState {
                     it.copy(
@@ -379,7 +391,7 @@ class CallForegroundService : Service() {
             } else {
                 Log.w(TAG, "refreshPresence: STUN failed, starting LAN-only listening")
                 isBackgroundListening = true
-                transport.startListeningForCall(peer, endpoint = null)
+                transport.startListeningForCall(peer, endpoint = null, fetchPeerOnIdle = false)
             }
         }
     }
@@ -539,6 +551,12 @@ class CallForegroundService : Service() {
         updateUiState { it.copy(errorMessage = null) }
     }
 
+    fun updatePeerName(newLabel: String) {
+        val updated = identityManager.updatePeerLabel(newLabel) ?: return
+        updateUiState { it.copy(pairedPeer = updated) }
+        notificationManager.notify(NOTIFICATION_ID_READY, buildReadyNotification())
+    }
+
     fun updateRelayAddress(address: String) {
         val cleaned = address.trim()
         identityManager.setRelayAddress(cleaned.ifEmpty { null })
@@ -566,7 +584,7 @@ class CallForegroundService : Service() {
             Log.d(TAG, "scheduleNetworkChangeRefresh: network settled, rebinding transport and refreshing presence")
             transport.onNetworkChanged()
             if (_uiState.value.pairedPeer != null) {
-                refreshPresence()
+                refreshPresence(forceFull = true)
             }
         }
     }
@@ -574,11 +592,13 @@ class CallForegroundService : Service() {
     private fun startPresenceLoop() {
         presenceLoopJob?.cancel()
         presenceLoopJob = serviceScope.launch {
+            var isFirstTick = true
             while (isActive) {
                 val peer = _uiState.value.pairedPeer
                 val state = _uiState.value.callState
                 if (peer != null && (state == CallConnectionState.IDLE || state == CallConnectionState.ENDED)) {
-                    refreshPresence()
+                    refreshPresence(forceFull = isFirstTick)
+                    isFirstTick = false
                 }
                 delay(PRESENCE_REFRESH_INTERVAL_MS)
             }
@@ -586,11 +606,11 @@ class CallForegroundService : Service() {
     }
 
     private fun startActiveCallAudio() {
-        if (callTimerJob?.isActive == true) return
+        if (!activeAudioStarted.compareAndSet(false, true)) return
         acquireWakeLock()
         startForegroundCompat(buildReadyNotification(), includeMic = hasRecordAudioPermission())
 
-        val channel = Channel<ByteArray>(capacity = 8, onBufferOverflow = BufferOverflow.DROP_OLDEST)
+        val channel = Channel<ByteArray>(capacity = 3, onBufferOverflow = BufferOverflow.DROP_OLDEST)
         audioSendChannel?.close()
         audioSendChannel = channel
         audioSendJob?.cancel()
@@ -629,6 +649,7 @@ class CallForegroundService : Service() {
     }
 
     private fun stopActiveCallAudio() {
+        activeAudioStarted.set(false)
         callTimerJob?.cancel()
         callTimerJob = null
         voiceEngine.stop()
@@ -721,6 +742,7 @@ class CallForegroundService : Service() {
             NotificationManager.IMPORTANCE_HIGH
         ).apply {
             description = "High-priority alerts for incoming WhisperLine calls"
+            lockscreenVisibility = Notification.VISIBILITY_PUBLIC
             setSound(null, null)
             enableVibration(true)
         }
@@ -749,13 +771,17 @@ class CallForegroundService : Service() {
             .build()
     }
 
-    private fun showIncomingCallNotification() {
-        val openIntent = PendingIntent.getActivity(
+    private fun showIncomingCallNotification(peerLabel: String) {
+        val fullScreenIntent = Intent(this, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_NEW_TASK or
+                Intent.FLAG_ACTIVITY_SINGLE_TOP or
+                Intent.FLAG_ACTIVITY_CLEAR_TOP
+            putExtra("incoming_call", true)
+        }
+        val pendingIntent = PendingIntent.getActivity(
             this,
             1,
-            Intent(this, MainActivity::class.java).apply {
-                flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
-            },
+            fullScreenIntent,
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
         val acceptIntent = PendingIntent.getService(
@@ -771,22 +797,29 @@ class CallForegroundService : Service() {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
 
-        val peerName = _uiState.value.pairedPeer?.label ?: "Paired Partner"
         val notification = NotificationCompat.Builder(this, CHANNEL_INCOMING)
             .setSmallIcon(android.R.drawable.sym_call_incoming)
             .setContentTitle("Incoming WhisperLine Call")
-            .setContentText("$peerName • Direct E2EE P2P")
-            .setPriority(NotificationCompat.PRIORITY_HIGH)
+            .setContentText("$peerLabel • Direct E2EE P2P")
+            .setPriority(NotificationCompat.PRIORITY_MAX)
             .setCategory(NotificationCompat.CATEGORY_CALL)
+            .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
+            .setOngoing(true)
             .setSilent(true)
             .setAutoCancel(true)
-            .setFullScreenIntent(openIntent, true)
-            .setContentIntent(openIntent)
+            .setFullScreenIntent(pendingIntent, true)
+            .setContentIntent(pendingIntent)
             .addAction(android.R.drawable.ic_menu_call, "Accept", acceptIntent)
             .addAction(android.R.drawable.ic_menu_close_clear_cancel, "Reject", rejectIntent)
             .build()
 
         notificationManager.notify(NOTIFICATION_ID_INCOMING, notification)
+
+        try {
+            startActivity(fullScreenIntent)
+        } catch (e: Exception) {
+            Log.d(TAG, "Direct startActivity blocked, relying on fullScreenIntent: ${e.message}")
+        }
     }
 
     companion object {
@@ -795,7 +828,7 @@ class CallForegroundService : Service() {
         private const val CHANNEL_INCOMING = "whisperline_incoming"
         private const val NOTIFICATION_ID_READY = 1001
         private const val NOTIFICATION_ID_INCOMING = 1002
-        private const val PRESENCE_REFRESH_INTERVAL_MS = 90_000L
+        private const val PRESENCE_REFRESH_INTERVAL_MS = 300_000L
 
         const val ACTION_ACCEPT_CALL = "com.whisperline.app.ACTION_ACCEPT_CALL"
         const val ACTION_REJECT_CALL = "com.whisperline.app.ACTION_REJECT_CALL"

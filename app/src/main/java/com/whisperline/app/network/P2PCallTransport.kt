@@ -248,6 +248,8 @@ class P2PCallTransport(
         }
     }
 
+    private fun hasRelayConfigured(): Boolean = !relayAddressString.isNullOrBlank()
+
     private fun parseWebSocketUrl(raw: String?): String? {
         val trimmed = raw?.trim()?.takeIf { it.isNotEmpty() } ?: return null
         return when {
@@ -592,17 +594,54 @@ class P2PCallTransport(
                 Log.w(TAG, "startOutgoingCall: STUN failed, continuing with LAN/DHT lookup")
             }
 
-            val peerRecord = manualPeerEndpoint ?: fetchPeerEndpointWithRetry(peer, secret)
-            ensureActive()
-
+            var peerRecord: PeerEndpointRecord? = manualPeerEndpoint
             var directReady = false
+
             if (peerRecord != null) {
                 lastKnownPeerRecord = peerRecord
                 _state.value = CallConnectionState.PUNCHING
                 directReady = performHolePunch(peerRecord)
                 ensureActive()
             } else {
-                Log.w(TAG, "startOutgoingCall: peer endpoint not found")
+                val lanPeerRecord = getFreshLanPeerEndpoint(localEndpoint?.localIp)
+                if (lanPeerRecord != null) {
+                    Log.d(TAG, "startOutgoingCall: using fresh LAN endpoint ${lanPeerRecord.localIp}:${lanPeerRecord.localPort}")
+                    peerRecord = lanPeerRecord
+                    lastKnownPeerRecord = lanPeerRecord
+                    _state.value = CallConnectionState.PUNCHING
+                    directReady = performHolePunch(lanPeerRecord)
+                    ensureActive()
+                } else if (_relayConnected.value && localEndpoint?.isSymmetricNat == true) {
+                    Log.i(TAG, "startOutgoingCall: symmetric NAT with connected relay, skipping DHT/hole punch for immediate relay fallback")
+                } else if (hasRelayConfigured()) {
+                    val directResult = withTimeoutOrNull(3_000L) {
+                        val fetched = fetchPeerEndpointWithRetry(peer, secret)
+                        ensureActive()
+                        if (fetched != null) {
+                            peerRecord = fetched
+                            lastKnownPeerRecord = fetched
+                            _state.value = CallConnectionState.PUNCHING
+                            performHolePunch(fetched)
+                        } else {
+                            Log.w(TAG, "startOutgoingCall: peer endpoint not found")
+                            false
+                        }
+                    }
+                    ensureActive()
+                    directReady = directResult == true
+                } else {
+                    val fetched = fetchPeerEndpointWithRetry(peer, secret)
+                    ensureActive()
+                    if (fetched != null) {
+                        peerRecord = fetched
+                        lastKnownPeerRecord = fetched
+                        _state.value = CallConnectionState.PUNCHING
+                        directReady = performHolePunch(fetched)
+                        ensureActive()
+                    } else {
+                        Log.w(TAG, "startOutgoingCall: peer endpoint not found")
+                    }
+                }
             }
 
             if (!directReady) {
@@ -658,7 +697,8 @@ class P2PCallTransport(
     suspend fun startListeningForCall(
         peer: PairedPeer,
         manualPeerEndpoint: PeerEndpointRecord? = null,
-        endpoint: StunEndpoint? = null
+        endpoint: StunEndpoint? = null,
+        fetchPeerOnIdle: Boolean = true
     ): Boolean = withContext(Dispatchers.IO) {
         Log.d(TAG, "startListeningForCall: peer=${peer.label}, providedEndpoint=${endpoint != null}")
         prepareSession(peer, initiator = false)
@@ -684,7 +724,11 @@ class P2PCallTransport(
             false
         }
 
-        val peerRecord = manualPeerEndpoint ?: fetchPeerEndpointWithRetry(peer, secret)
+        val peerRecord = manualPeerEndpoint ?: if (fetchPeerOnIdle) {
+            fetchPeerEndpointWithRetry(peer, secret)
+        } else {
+            null
+        }
         if (peerRecord != null) {
             lastKnownPeerRecord = peerRecord
             _state.value = CallConnectionState.PUNCHING
@@ -898,6 +942,7 @@ class P2PCallTransport(
     private suspend fun broadcastLanEndpoint(endpoint: StunEndpoint?, secret: ByteArray) {
         withContext(Dispatchers.IO) {
             val localIp = endpoint?.localIp ?: StunClient.getLocalIpv4(context)
+            if (!isPrivateLanIp(localIp)) return@withContext
             val localPort = endpoint?.localPort ?: router.localPort
             val publicIp = endpoint?.publicIp ?: localIp ?: return@withContext
             val publicPort = endpoint?.publicPort ?: localPort
@@ -1013,9 +1058,16 @@ class P2PCallTransport(
 
     private fun startIdlePinholeKeepalive() {
         idlePinholeJob?.cancel()
+        if (_relayConnected.value || latestLocalEndpoint?.isSymmetricNat == true) {
+            Log.d(TAG, "startIdlePinholeKeepalive: skipped (relayConnected=${_relayConnected.value}, symmetric=${latestLocalEndpoint?.isSymmetricNat})")
+            return
+        }
         idlePinholeJob = scope.launch {
             while (isActive) {
                 delay(IDLE_PINHOLE_KEEPALIVE_INTERVAL_MS)
+                if (_relayConnected.value || latestLocalEndpoint?.isSymmetricNat == true) {
+                    continue
+                }
                 val current = _state.value
                 if (current != CallConnectionState.IDLE) {
                     if (current == CallConnectionState.ENDED) break
@@ -1427,8 +1479,8 @@ class P2PCallTransport(
         private const val WL_MAGIC_1 = 'L'.code.toByte()
 
         private const val LAN_DISCOVERY_PORT = 49321
-        private const val LAN_BROADCAST_INTERVAL_MS = 5_000L
-        private const val LAN_ENDPOINT_MAX_AGE_MS = 15_000L
+        private const val LAN_BROADCAST_INTERVAL_MS = 15_000L
+        private const val LAN_ENDPOINT_MAX_AGE_MS = 45_000L
         private const val IDLE_PINHOLE_KEEPALIVE_INTERVAL_MS = 15_000L
         private val LAN_MAGIC = "WLLAN".toByteArray(Charsets.US_ASCII)
 
@@ -1462,7 +1514,7 @@ class P2PCallTransport(
         private const val RELAY_REG_INTERVAL_MS = 15_000L
         private const val RELAY_ROOM_TOKEN_SIZE = 16
         private const val RELAY_SLOT_SIZE = 4
-        private const val WS_PING_INTERVAL_SEC = 20L
+        private const val WS_PING_INTERVAL_SEC = 45L
         private const val WS_RECONNECT_FAST_DELAY_MS = 500L
         private const val WS_RECONNECT_DELAY_MS = 5_000L
         private const val WS_CONNECT_WAIT_MS = 5_000L

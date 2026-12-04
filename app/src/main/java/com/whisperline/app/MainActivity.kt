@@ -1,14 +1,19 @@
 package com.whisperline.app
 
 import android.Manifest
+import android.app.NotificationManager
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.ServiceConnection
 import android.content.pm.PackageManager
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.IBinder
+import android.os.PowerManager
+import android.provider.Settings
+import android.util.Log
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
@@ -36,6 +41,9 @@ class MainActivity : ComponentActivity() {
 
     private var boundService: CallForegroundService? = null
     private var isBound = false
+    private var needsFullScreenIntentPermission by mutableStateOf(false)
+    private var needsOverlayPermission by mutableStateOf(false)
+    private var needsBatteryOptimizationExemption by mutableStateOf(false)
 
     private val serviceConnection = object : ServiceConnection {
         override fun onServiceConnected(name: ComponentName?, service: IBinder?) {
@@ -56,8 +64,15 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
+            setShowWhenLocked(true)
+            setTurnScreenOn(true)
+        }
         enableEdgeToEdge()
         requestRequiredPermissions()
+        updateFullScreenIntentStatus()
+        updateOverlayPermissionStatus()
+        updateBatteryOptimizationStatus()
         startAndBindCallService()
 
         setContent {
@@ -84,9 +99,15 @@ class MainActivity : ComponentActivity() {
                         WhisperRoute.HOME -> {
                             HomeScreen(
                                 state = uiState,
+                                needsFullScreenIntentPermission = needsFullScreenIntentPermission,
+                                onOpenFullScreenIntentSettings = { openFullScreenIntentSettings() },
+                                needsOverlayPermission = needsOverlayPermission,
+                                onOpenOverlaySettings = { openOverlayPermissionSettings() },
+                                needsBatteryOptimizationExemption = needsBatteryOptimizationExemption,
+                                onRequestBatteryOptimizationExemption = { requestBatteryOptimizationExemption() },
                                 onOpenQrPair = { currentRoute = WhisperRoute.QR_PAIR },
                                 onUnpair = { activeService?.unpair() },
-                                onRefreshPresence = { activeService?.refreshPresence() },
+                                onRefreshPresence = { activeService?.refreshPresence(forceFull = true) },
                                 onStartCall = { activeService?.startCall() },
                                 onGenerateManualInvite = { activeService?.generateManualInvite() },
                                 onStartManualCall = { token ->
@@ -94,6 +115,9 @@ class MainActivity : ComponentActivity() {
                                 },
                                 onSaveRelayAddress = { addr ->
                                     activeService?.updateRelayAddress(addr)
+                                },
+                                onRenamePartner = { newName ->
+                                    activeService?.updatePeerName(newName)
                                 },
                                 onDismissError = { activeService?.clearError() }
                             )
@@ -118,6 +142,21 @@ class MainActivity : ComponentActivity() {
                     }
                 }
             }
+        }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        updateFullScreenIntentStatus()
+        updateOverlayPermissionStatus()
+        updateBatteryOptimizationStatus()
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        if (intent.getBooleanExtra("incoming_call", false)) {
+            Log.d("MainActivity", "onNewIntent: launched for incoming call")
         }
     }
 
@@ -149,5 +188,49 @@ class MainActivity : ComponentActivity() {
         if (missing.isNotEmpty()) {
             permissionLauncher.launch(missing.toTypedArray())
         }
+    }
+
+    private fun updateFullScreenIntentStatus() {
+        needsFullScreenIntentPermission = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            val nm = getSystemService(NotificationManager::class.java)
+            nm != null && !nm.canUseFullScreenIntent()
+        } else {
+            false
+        }
+    }
+
+    private fun openFullScreenIntentSettings() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            val intent = Intent(
+                Settings.ACTION_MANAGE_APP_USE_FULL_SCREEN_INTENT,
+                Uri.parse("package:$packageName")
+            )
+            startActivity(intent)
+        }
+    }
+
+    private fun updateOverlayPermissionStatus() {
+        needsOverlayPermission = !Settings.canDrawOverlays(this)
+    }
+
+    private fun openOverlayPermissionSettings() {
+        val intent = Intent(
+            Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+            Uri.parse("package:$packageName")
+        )
+        startActivity(intent)
+    }
+
+    private fun updateBatteryOptimizationStatus() {
+        val pm = getSystemService(PowerManager::class.java)
+        needsBatteryOptimizationExemption = pm != null && !pm.isIgnoringBatteryOptimizations(packageName)
+    }
+
+    private fun requestBatteryOptimizationExemption() {
+        val intent = Intent(
+            Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
+            Uri.parse("package:$packageName")
+        )
+        startActivity(intent)
     }
 }

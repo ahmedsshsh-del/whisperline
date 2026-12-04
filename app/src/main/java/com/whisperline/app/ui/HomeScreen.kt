@@ -22,6 +22,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Call
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ContentCopy
+import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.ExpandLess
 import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material.icons.filled.LinkOff
@@ -29,6 +30,7 @@ import androidx.compose.material.icons.filled.QrCode2
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Shield
 import androidx.compose.material.icons.filled.VerifiedUser
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
@@ -66,6 +68,12 @@ import com.whisperline.app.ui.theme.WhisperMutedText
 @Composable
 fun HomeScreen(
     state: WhisperUiState,
+    needsFullScreenIntentPermission: Boolean = false,
+    onOpenFullScreenIntentSettings: () -> Unit = {},
+    needsOverlayPermission: Boolean = false,
+    onOpenOverlaySettings: () -> Unit = {},
+    needsBatteryOptimizationExemption: Boolean = false,
+    onRequestBatteryOptimizationExemption: () -> Unit = {},
     onOpenQrPair: () -> Unit,
     onUnpair: () -> Unit,
     onRefreshPresence: () -> Unit,
@@ -73,6 +81,7 @@ fun HomeScreen(
     onGenerateManualInvite: () -> Unit,
     onStartManualCall: (String) -> Unit,
     onSaveRelayAddress: (String) -> Unit,
+    onRenamePartner: (String) -> Unit,
     onDismissError: () -> Unit
 ) {
     val clipboard = LocalClipboardManager.current
@@ -80,6 +89,8 @@ fun HomeScreen(
     var tokenInput by remember { mutableStateOf("") }
     var relayExpanded by remember { mutableStateOf(false) }
     var relayInput by remember(state.relayAddress) { mutableStateOf(state.relayAddress) }
+    var showRenameDialog by remember { mutableStateOf(false) }
+    var renameInput by remember { mutableStateOf("") }
 
     Scaffold(
         containerColor = MaterialTheme.colorScheme.background
@@ -133,6 +144,102 @@ fun HomeScreen(
                             color = MaterialTheme.colorScheme.onPrimaryContainer,
                             fontWeight = FontWeight.SemiBold
                         )
+                    }
+                }
+            }
+
+            // Full-screen incoming call permission banner (Android 14+)
+            if (needsFullScreenIntentPermission) {
+                Card(
+                    colors = CardDefaults.cardColors(
+                        containerColor = WhisperAmber.copy(alpha = 0.14f)
+                    ),
+                    shape = RoundedCornerShape(14.dp)
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 14.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Text(
+                            text = "Allow full-screen incoming calls so calls pop up on the lock screen.",
+                            color = MaterialTheme.colorScheme.onBackground,
+                            style = MaterialTheme.typography.bodySmall,
+                            modifier = Modifier.weight(1f)
+                        )
+                        TextButton(onClick = onOpenFullScreenIntentSettings) {
+                            Text(
+                                text = "Enable",
+                                color = WhisperAmber,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                        }
+                    }
+                }
+            }
+
+            // Display over other apps permission banner
+            if (needsOverlayPermission) {
+                Card(
+                    colors = CardDefaults.cardColors(
+                        containerColor = WhisperAmber.copy(alpha = 0.14f)
+                    ),
+                    shape = RoundedCornerShape(14.dp)
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 14.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Text(
+                            text = "Allow \"Display over other apps\" so incoming calls appear over other apps.",
+                            color = MaterialTheme.colorScheme.onBackground,
+                            style = MaterialTheme.typography.bodySmall,
+                            modifier = Modifier.weight(1f)
+                        )
+                        TextButton(onClick = onOpenOverlaySettings) {
+                            Text(
+                                text = "Enable",
+                                color = WhisperAmber,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                        }
+                    }
+                }
+            }
+
+            // Battery optimization exemption banner
+            if (needsBatteryOptimizationExemption) {
+                Card(
+                    colors = CardDefaults.cardColors(
+                        containerColor = WhisperAmber.copy(alpha = 0.14f)
+                    ),
+                    shape = RoundedCornerShape(14.dp)
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 14.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Text(
+                            text = "Disable battery optimization so the system doesn't kill WhisperLine in the background.",
+                            color = MaterialTheme.colorScheme.onBackground,
+                            style = MaterialTheme.typography.bodySmall,
+                            modifier = Modifier.weight(1f)
+                        )
+                        TextButton(onClick = onRequestBatteryOptimizationExemption) {
+                            Text(
+                                text = "Disable Battery Optimization",
+                                color = WhisperAmber,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                        }
                     }
                 }
             }
@@ -264,6 +371,18 @@ fun HomeScreen(
                                     text = "Paired • End-to-End Encrypted",
                                     style = MaterialTheme.typography.bodySmall,
                                     color = WhisperEmerald
+                                )
+                            }
+                            IconButton(
+                                onClick = {
+                                    renameInput = peer.label
+                                    showRenameDialog = true
+                                }
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.Edit,
+                                    contentDescription = "Rename Partner",
+                                    tint = WhisperMutedText
                                 )
                             }
                         }
@@ -607,6 +726,41 @@ fun HomeScreen(
                     }
                 }
             }
+        }
+
+        if (showRenameDialog && state.pairedPeer != null) {
+            AlertDialog(
+                onDismissRequest = { showRenameDialog = false },
+                title = { Text("Rename Partner") },
+                text = {
+                    OutlinedTextField(
+                        value = renameInput,
+                        onValueChange = { if (it.length <= 32) renameInput = it },
+                        label = { Text("Partner Name") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                },
+                confirmButton = {
+                    TextButton(
+                        onClick = {
+                            val trimmed = renameInput.trim()
+                            if (trimmed.isNotEmpty()) {
+                                onRenamePartner(trimmed)
+                                showRenameDialog = false
+                            }
+                        },
+                        enabled = renameInput.trim().isNotEmpty()
+                    ) {
+                        Text("Save")
+                    }
+                },
+                dismissButton = {
+                    TextButton(onClick = { showRenameDialog = false }) {
+                        Text("Cancel")
+                    }
+                }
+            )
         }
     }
 }

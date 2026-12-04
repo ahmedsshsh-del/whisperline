@@ -4,7 +4,7 @@ const http = require("http");
 const { WebSocketServer, WebSocket } = require("ws");
 
 const PORT = parseInt(process.env.PORT || "8080", 10);
-const HEARTBEAT_INTERVAL_MS = 15_000;
+const HEARTBEAT_INTERVAL_MS = 25_000;
 const HEADER_SIZE = 24; // 4B magic + 16B room_token + 4B sender_slot
 const MAGIC_REG = Buffer.from("WLRG", "ascii");
 const MAGIC_FWD = Buffer.from("WLFW", "ascii");
