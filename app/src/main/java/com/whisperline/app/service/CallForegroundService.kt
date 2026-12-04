@@ -6,8 +6,10 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
+import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.net.ConnectivityManager
@@ -126,6 +128,16 @@ class CallForegroundService : Service() {
     @Volatile
     private var isBackgroundListening: Boolean = false
 
+    private val wakeEventReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            val action = intent?.action ?: return
+            if (action == Intent.ACTION_USER_PRESENT || action == PowerManager.ACTION_DEVICE_IDLE_MODE_CHANGED) {
+                Log.d(TAG, "wakeEventReceiver: $action -> verifying relay health")
+                verifyRelayHealth()
+            }
+        }
+    }
+
     private val networkCallback = object : ConnectivityManager.NetworkCallback() {
         override fun onAvailable(network: Network) {
             if (network == lastActiveNetwork) return
@@ -189,9 +201,20 @@ class CallForegroundService : Service() {
             Log.w(TAG, "Failed to register default network callback: ${e.message}")
         }
 
+        val wakeFilter = IntentFilter().apply {
+            addAction(Intent.ACTION_USER_PRESENT)
+            addAction(PowerManager.ACTION_DEVICE_IDLE_MODE_CHANGED)
+        }
+        try {
+            ContextCompat.registerReceiver(this, wakeEventReceiver, wakeFilter, ContextCompat.RECEIVER_NOT_EXPORTED)
+        } catch (e: Exception) {
+            Log.w(TAG, "Failed to register wakeEventReceiver: ${e.message}")
+        }
+
         startForegroundCompat(buildReadyNotification(), includeMic = false)
 
         if (_uiState.value.pairedPeer != null) {
+            ServiceWatchdogReceiver.schedule(this)
             startPresenceLoop()
         }
     }
@@ -207,7 +230,19 @@ class CallForegroundService : Service() {
 
     override fun onBind(intent: Intent?): IBinder = binder
 
+    override fun onTimeout(startId: Int, fgsType: Int) {
+        Log.w(TAG, "onTimeout(startId=$startId, fgsType=$fgsType): stopping service cleanly")
+        releaseScreenWakeLock()
+        releaseWakeLock()
+        releaseWifiLock()
+        stopSelf(startId)
+    }
+
     override fun onDestroy() {
+        try {
+            unregisterReceiver(wakeEventReceiver)
+        } catch (_: Exception) {
+        }
         try {
             connectivityManager?.unregisterNetworkCallback(networkCallback)
         } catch (_: Exception) {
@@ -335,6 +370,7 @@ class CallForegroundService : Service() {
         updateUiState { it.copy(errorMessage = null) }
         identityManager.savePairedPeer(peer)
         reloadIdentityState()
+        ServiceWatchdogReceiver.schedule(this)
         acquireWifiLock()
         startPresenceLoop()
         return true
@@ -342,6 +378,7 @@ class CallForegroundService : Service() {
 
     fun unpair() {
         Log.d(TAG, "unpair: clearing paired peer")
+        ServiceWatchdogReceiver.cancel(this)
         presenceLoopJob?.cancel()
         presenceRefreshJob?.cancel()
         releaseWifiLock()
@@ -365,6 +402,12 @@ class CallForegroundService : Service() {
         }
     }
 
+    fun verifyRelayHealth() {
+        serviceScope.launch {
+            transport.verifyOrReconnectRelay()
+        }
+    }
+
     fun refreshPresence(forceFull: Boolean = false) {
         val peer = _uiState.value.pairedPeer ?: return
         val currentCall = _uiState.value.callState
@@ -373,7 +416,8 @@ class CallForegroundService : Service() {
         presenceRefreshJob?.cancel()
         presenceRefreshJob = serviceScope.launch {
             if (!forceFull && transport.relayConnected.value) {
-                Log.d(TAG, "refreshPresence: relay connected on periodic tick, skipping STUN/UPnP/DHT")
+                Log.d(TAG, "refreshPresence: relay connected on periodic tick, verifying relay health & skipping STUN/UPnP/DHT")
+                transport.verifyOrReconnectRelay()
                 transport.resetToIdle()
                 updateUiState {
                     it.copy(
@@ -793,15 +837,25 @@ class CallForegroundService : Service() {
     }
 
     private fun startForegroundCompat(notification: Notification, includeMic: Boolean) {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            val type = if (includeMic && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
-            } else {
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
+        when {
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE -> {
+                val type = if (includeMic) {
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+                } else {
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
+                }
+                startForeground(NOTIFICATION_ID_READY, notification, type)
             }
-            startForeground(NOTIFICATION_ID_READY, notification, type)
-        } else {
-            startForeground(NOTIFICATION_ID_READY, notification)
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.R -> {
+                if (includeMic) {
+                    startForeground(NOTIFICATION_ID_READY, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE)
+                } else {
+                    startForeground(NOTIFICATION_ID_READY, notification)
+                }
+            }
+            else -> {
+                startForeground(NOTIFICATION_ID_READY, notification)
+            }
         }
     }
 

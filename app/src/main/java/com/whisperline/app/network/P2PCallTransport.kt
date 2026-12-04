@@ -41,6 +41,7 @@ import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.security.SecureRandom
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 
 enum class CallConnectionState {
@@ -147,6 +148,9 @@ class P2PCallTransport(
 
     @Volatile
     private var wsOpenDeferred: CompletableDeferred<Boolean>? = null
+
+    private val lastWsActivityMs = AtomicLong(0L)
+    private val wsReconnectAttempt = AtomicInteger(0)
 
     @Volatile
     private var relayAddressString: String? = null
@@ -284,6 +288,7 @@ class P2PCallTransport(
     private fun disconnectWebSocketRelay() {
         wsReconnectJob?.cancel()
         wsReconnectJob = null
+        wsReconnectAttempt.set(0)
         wsConnecting = false
         wsOpenDeferred?.complete(false)
         wsOpenDeferred = null
@@ -311,19 +316,47 @@ class P2PCallTransport(
         if (wsReconnectJob?.isActive == true) return
         val url = parseWebSocketUrl(relayAddressString) ?: return
         if (identityManager.getPairedPeer() == null) return
-        val delayMs = when (_state.value) {
+        val isActiveCall = when (_state.value) {
             CallConnectionState.CONNECTED,
             CallConnectionState.RINGING_IN,
             CallConnectionState.RINGING_OUT,
             CallConnectionState.PUNCHING,
-            CallConnectionState.DISCOVERING -> WS_RECONNECT_FAST_DELAY_MS
-            else -> WS_RECONNECT_DELAY_MS
+            CallConnectionState.DISCOVERING -> true
+            else -> false
         }
-        Log.d(TAG, "scheduleWebSocketReconnect: scheduling reconnect in ${delayMs}ms (state=${_state.value})")
+        val attempt = wsReconnectAttempt.getAndIncrement()
+        val delayMs = if (isActiveCall) {
+            WS_RECONNECT_FAST_DELAY_MS
+        } else {
+            val backoffMs = WS_RECONNECT_DELAY_MS * (1L shl attempt.coerceAtMost(4))
+            backoffMs.coerceAtMost(WS_RECONNECT_MAX_DELAY_MS)
+        }
+        Log.d(TAG, "scheduleWebSocketReconnect: scheduling reconnect in ${delayMs}ms (attempt=$attempt, state=${_state.value})")
         wsReconnectJob = scope.launch {
             delay(delayMs)
             wsReconnectJob = null
             if (parseWebSocketUrl(relayAddressString) == url && identityManager.getPairedPeer() != null) {
+                ensureWebSocketConnected(forceReconnect = true)
+            }
+        }
+    }
+
+    fun verifyOrReconnectRelay() {
+        if (!hasRelayConfigured()) return
+        if (parseWebSocketUrl(relayAddressString) == null) return
+        if (identityManager.getPairedPeer() == null) return
+        val ws = activeWebSocket
+        val stale = System.currentTimeMillis() - lastWsActivityMs.get() > WS_ACTIVITY_STALE_MS
+        if (ws == null || !_relayConnected.value || stale) {
+            Log.d(TAG, "verifyOrReconnectRelay: reconnecting (wsNull=${ws == null}, connected=${_relayConnected.value}, stale=$stale)")
+            wsConnecting = false
+            ensureWebSocketConnected(forceReconnect = true)
+        } else {
+            val regPacket = buildRelayRegPacket() ?: return
+            val sent = ws.send(ByteString.of(*regPacket))
+            if (!sent) {
+                Log.w(TAG, "verifyOrReconnectRelay: WLRG send returned false, forcing reconnect")
+                wsConnecting = false
                 ensureWebSocketConnected(forceReconnect = true)
             }
         }
@@ -369,23 +402,46 @@ class P2PCallTransport(
                     return
                 }
                 Log.d(TAG, "WebSocket relay onOpen: $url (code=${response.code})")
+                lastWsActivityMs.set(System.currentTimeMillis())
                 wsConnecting = false
                 openDeferred.complete(true)
                 val regPacket = buildRelayRegPacket()
                 if (regPacket != null) {
-                    webSocket.send(ByteString.of(*regPacket))
+                    val sent = webSocket.send(ByteString.of(*regPacket))
+                    if (!sent) {
+                        Log.w(TAG, "WebSocket relay onOpen: failed to send initial WLRG; closing and scheduling reconnect")
+                        activeWebSocket = null
+                        _relayConnected.value = false
+                        try {
+                            webSocket.close(1000, "WLRG send failed")
+                        } catch (_: Exception) {
+                        }
+                        scheduleWebSocketReconnect()
+                    }
                 }
             }
 
             override fun onMessage(webSocket: WebSocket, bytes: ByteString) {
                 if (activeWebSocket !== webSocket) return
+                lastWsActivityMs.set(System.currentTimeMillis())
                 val data = bytes.toByteArray()
                 if (data.size == 4 && data.contentEquals(RELAY_OK_MAGIC)) {
                     Log.d(TAG, "WebSocket relay WLOK received; relayConnected=true")
+                    wsReconnectAttempt.set(0)
                     _relayConnected.value = true
                     return
                 }
                 handleIncomingPacket(data, WS_RELAY_SENTINEL_ADDR, fromRelayOverride = true)
+            }
+
+            override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
+                if (activeWebSocket !== webSocket) return
+                Log.d(TAG, "WebSocket relay closing ($code, reason=$reason)")
+                activeWebSocket = null
+                wsConnecting = false
+                openDeferred.complete(false)
+                _relayConnected.value = false
+                scheduleWebSocketReconnect()
             }
 
             override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
@@ -1565,6 +1621,8 @@ class P2PCallTransport(
         private const val WS_PING_INTERVAL_SEC = 45L
         private const val WS_RECONNECT_FAST_DELAY_MS = 500L
         private const val WS_RECONNECT_DELAY_MS = 5_000L
+        private const val WS_RECONNECT_MAX_DELAY_MS = 60_000L
+        private const val WS_ACTIVITY_STALE_MS = 90_000L
         private const val WS_CONNECT_WAIT_MS = 5_000L
         private val WS_RELAY_SENTINEL_ADDR = InetSocketAddress("127.0.0.1", 0)
         private val AAD_HELLO = "WL_HELLO".toByteArray(Charsets.UTF_8)
