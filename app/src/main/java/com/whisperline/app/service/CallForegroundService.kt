@@ -238,7 +238,7 @@ class CallForegroundService : Service() {
                 updateUiState { it.copy(packetsRx = it.packetsRx + 1L) }
             }
             onIncomingRing = {
-                Log.d(TAG, "onIncomingRing: incoming call from ${_uiState.value.pairedPeer?.label}")
+                Log.d(TAG, "onIncomingRing: wake locks + ringtone + notification (peer=${_uiState.value.pairedPeer?.label})")
                 presenceRefreshJob?.cancel()
                 isBackgroundListening = false
                 acquireWakeLock()
@@ -253,7 +253,9 @@ class CallForegroundService : Service() {
                     )
                 }
                 val peerLabel = _uiState.value.pairedPeer?.label ?: "Paired Partner"
-                ringtonePlayer.startIncomingRingtone()
+                serviceScope.launch(Dispatchers.Main) {
+                    ringtonePlayer.startIncomingRingtone()
+                }
                 showIncomingCallNotification(peerLabel)
             }
             onCallAccepted = {
@@ -899,7 +901,7 @@ class CallForegroundService : Service() {
     companion object {
         private const val TAG = "CallForegroundService"
         private const val CHANNEL_READY = "whisperline_ready"
-        private const val CHANNEL_INCOMING = "whisperline_incoming"
+        private const val CHANNEL_INCOMING = "whisperline_incoming_v2"
         private const val NOTIFICATION_ID_READY = 1001
         private const val NOTIFICATION_ID_INCOMING = 1002
         private const val PRESENCE_REFRESH_INTERVAL_MS = 300_000L

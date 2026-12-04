@@ -2,11 +2,14 @@ package com.whisperline.app.audio
 
 import android.content.Context
 import android.media.AudioAttributes
+import android.media.AudioFocusRequest
 import android.media.AudioManager
 import android.media.MediaPlayer
 import android.media.RingtoneManager
 import android.media.ToneGenerator
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import android.os.VibrationEffect
 import android.os.Vibrator
 import android.os.VibratorManager
@@ -27,10 +30,12 @@ import kotlinx.coroutines.launch
 class RingtonePlayer(private val context: Context) {
 
     private val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+    private val mainHandler = Handler(Looper.getMainLooper())
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val lock = Any()
 
     private var mediaPlayer: MediaPlayer? = null
+    private var audioFocusRequest: AudioFocusRequest? = null
     private var toneGenerator: ToneGenerator? = null
     private var ringbackJob: Job? = null
 
@@ -45,6 +50,15 @@ class RingtonePlayer(private val context: Context) {
     }
 
     fun startIncomingRingtone() {
+        if (Looper.myLooper() != Looper.getMainLooper()) {
+            Log.d(TAG, "startIncomingRingtone: dispatching to Main looper")
+            mainHandler.post { startIncomingRingtoneInternal() }
+            return
+        }
+        startIncomingRingtoneInternal()
+    }
+
+    private fun startIncomingRingtoneInternal() {
         stopAll()
 
         val mode = audioManager.ringerMode
@@ -58,24 +72,50 @@ class RingtonePlayer(private val context: Context) {
         }
 
         if (mode != AudioManager.RINGER_MODE_NORMAL) {
+            Log.d(TAG, "startIncomingRingtone: ringerMode=$mode (not NORMAL), skipping audio")
             return
         }
 
         val uri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE)
             ?: RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION)
-            ?: return
+        if (uri == null) {
+            Log.w(TAG, "startIncomingRingtone: no default ringtone or notification URI available")
+            return
+        }
+
+        val ringtoneAttrs = AudioAttributes.Builder()
+            .setUsage(AudioAttributes.USAGE_NOTIFICATION_RINGTONE)
+            .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+            .build()
 
         synchronized(lock) {
             try {
+                val focusReq = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT)
+                    .setAudioAttributes(ringtoneAttrs)
+                    .setOnAudioFocusChangeListener { change ->
+                        Log.d(TAG, "startIncomingRingtone: audio focus changed ($change)")
+                    }
+                    .build()
+                val focusResult = audioManager.requestAudioFocus(focusReq)
+                if (focusResult == AudioManager.AUDIOFOCUS_REQUEST_GRANTED) {
+                    audioFocusRequest = focusReq
+                    Log.d(TAG, "startIncomingRingtone: audio focus granted (AUDIOFOCUS_GAIN_TRANSIENT)")
+                } else {
+                    Log.w(TAG, "startIncomingRingtone: audio focus not granted (result=$focusResult)")
+                }
+            } catch (e: Exception) {
+                Log.w(TAG, "startIncomingRingtone: failed to request audio focus", e)
+            }
+
+            try {
                 val player = MediaPlayer().apply {
-                    setAudioAttributes(
-                        AudioAttributes.Builder()
-                            .setUsage(AudioAttributes.USAGE_NOTIFICATION_RINGTONE)
-                            .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
-                            .build()
-                    )
+                    setAudioAttributes(ringtoneAttrs)
                     setDataSource(context, uri)
                     isLooping = true
+                    setOnErrorListener { _, what, extra ->
+                        Log.w(TAG, "startIncomingRingtone: MediaPlayer error what=$what extra=$extra")
+                        false
+                    }
                     prepare()
                     start()
                 }
@@ -84,6 +124,7 @@ class RingtonePlayer(private val context: Context) {
             } catch (e: Exception) {
                 Log.w(TAG, "startIncomingRingtone: failed to play ringtone", e)
                 mediaPlayer = null
+                abandonIncomingAudioFocusLocked()
             }
         }
     }
@@ -140,23 +181,28 @@ class RingtonePlayer(private val context: Context) {
                     if (player.isPlaying) {
                         player.stop()
                     }
-                } catch (_: Exception) {
+                } catch (e: Exception) {
+                    Log.w(TAG, "stopAll: error stopping MediaPlayer", e)
                 }
                 try {
                     player.release()
-                } catch (_: Exception) {
+                } catch (e: Exception) {
+                    Log.w(TAG, "stopAll: error releasing MediaPlayer", e)
                 }
             }
             mediaPlayer = null
+            abandonIncomingAudioFocusLocked()
 
             toneGenerator?.let { tg ->
                 try {
                     tg.stopTone()
-                } catch (_: Exception) {
+                } catch (e: Exception) {
+                    Log.w(TAG, "stopAll: error stopping ToneGenerator", e)
                 }
                 try {
                     tg.release()
-                } catch (_: Exception) {
+                } catch (e: Exception) {
+                    Log.w(TAG, "stopAll: error releasing ToneGenerator", e)
                 }
             }
             toneGenerator = null
@@ -164,7 +210,19 @@ class RingtonePlayer(private val context: Context) {
 
         try {
             vibrator?.cancel()
-        } catch (_: Exception) {
+        } catch (e: Exception) {
+            Log.w(TAG, "stopAll: error cancelling vibrator", e)
+        }
+    }
+
+    private fun abandonIncomingAudioFocusLocked() {
+        audioFocusRequest?.let { req ->
+            try {
+                audioManager.abandonAudioFocusRequest(req)
+            } catch (e: Exception) {
+                Log.w(TAG, "abandonIncomingAudioFocusLocked: failed to abandon focus", e)
+            }
+            audioFocusRequest = null
         }
     }
 

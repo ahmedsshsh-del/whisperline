@@ -14,10 +14,12 @@ import android.os.IBinder
 import android.os.PowerManager
 import android.provider.Settings
 import android.util.Log
+import android.view.WindowManager
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -64,10 +66,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
-            setShowWhenLocked(true)
-            setTurnScreenOn(true)
-        }
+        applyLockscreenFlags(keepScreenOn = intent?.getBooleanExtra("incoming_call", false) == true)
         enableEdgeToEdge()
         requestRequiredPermissions()
         updateFullScreenIntentStatus()
@@ -84,6 +83,11 @@ class MainActivity : ComponentActivity() {
                 val activeService = boundService ?: serviceRef
                 val inCall = uiState.callState != CallConnectionState.IDLE &&
                     uiState.callState != CallConnectionState.ENDED
+
+                LaunchedEffect(uiState.callState) {
+                    val isRingingIn = uiState.callState == CallConnectionState.RINGING_IN
+                    applyLockscreenFlags(keepScreenOn = isRingingIn || inCall)
+                }
 
                 if (inCall) {
                     CallScreen(
@@ -157,6 +161,23 @@ class MainActivity : ComponentActivity() {
         setIntent(intent)
         if (intent.getBooleanExtra("incoming_call", false)) {
             Log.d("MainActivity", "onNewIntent: launched for incoming call")
+            applyLockscreenFlags(keepScreenOn = true)
+        }
+    }
+
+    private fun applyLockscreenFlags(keepScreenOn: Boolean) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
+            setShowWhenLocked(true)
+            setTurnScreenOn(true)
+        }
+        @Suppress("DEPRECATION")
+        val lockFlags = WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED or
+            WindowManager.LayoutParams.FLAG_TURN_SCREEN_ON
+        window.addFlags(lockFlags)
+        if (keepScreenOn) {
+            window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        } else {
+            window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         }
     }
 
