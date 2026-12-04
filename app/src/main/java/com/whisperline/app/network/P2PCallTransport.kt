@@ -704,6 +704,14 @@ class P2PCallTransport(
         endpoint: StunEndpoint? = null,
         fetchPeerOnIdle: Boolean = true
     ): Boolean = withContext(Dispatchers.IO) {
+        val currentState = _state.value
+        if (currentState == CallConnectionState.RINGING_IN ||
+            currentState == CallConnectionState.RINGING_OUT ||
+            currentState == CallConnectionState.CONNECTED
+        ) {
+            Log.d(TAG, "startListeningForCall: skipping reset while in state=$currentState")
+            return@withContext true
+        }
         Log.d(TAG, "startListeningForCall: peer=${peer.label}, providedEndpoint=${endpoint != null}")
         prepareSession(peer, initiator = false)
         _state.value = CallConnectionState.DISCOVERING
@@ -1239,6 +1247,13 @@ class P2PCallTransport(
     }
 
     private fun handleHello(data: ByteArray, sender: InetSocketAddress, fromRelay: Boolean) {
+        val currentState = _state.value
+        if (currentState == CallConnectionState.CONNECTED ||
+            currentState == CallConnectionState.RINGING_OUT
+        ) {
+            Log.d(TAG, "handleHello: ignoring HELLO while in state=$currentState")
+            return
+        }
         val peer = currentPeer ?: return
         val secret = pairingSecret ?: return
         val priv = localEphPriv ?: return
@@ -1253,7 +1268,15 @@ class P2PCallTransport(
         punchAckDeferred?.complete(sender)
 
         val shared = CallCrypto.computeSharedSecret(priv, peerEphPub)
-        sessionKeys = CallCrypto.deriveSessionKeys(shared, secret, isInitiator = false)
+        val newKeys = CallCrypto.deriveSessionKeys(shared, secret, isInitiator = false)
+        val prevKeys = sessionKeys
+        if (prevKeys == null || !prevKeys.sessionId.contentEquals(newKeys.sessionId)) {
+            rxControlWindow.reset()
+            rxAudioWindow.reset()
+            txControlSeq.set(1L)
+            txAudioSeq.set(1L)
+        }
+        sessionKeys = newKeys
         Log.d(TAG, "handleHello: session keys derived as responder (fromRelay=$fromRelay), sending HELLO_ACK to $sender")
 
         val ackPacket = buildSignedKeyPacket(PKT_HELLO_ACK, myEphPub, secret, AAD_HELLO_ACK)
@@ -1395,6 +1418,13 @@ class P2PCallTransport(
         }
     }
 
+    fun resetToIdle() {
+        if (_state.value == CallConnectionState.ENDED) {
+            _state.value = CallConnectionState.IDLE
+            startIdlePinholeKeepalive()
+        }
+    }
+
     private fun endCallInternal(reason: String) {
         Log.d(TAG, "endCallInternal: reason=$reason")
         keepaliveJob?.cancel()
@@ -1402,6 +1432,20 @@ class P2PCallTransport(
             _state.value = CallConnectionState.ENDED
             onCallEnded?.invoke(reason)
         }
+        punchAckDeferred?.cancel()
+        punchAckDeferred = null
+        helloAckDeferred?.cancel()
+        helloAckDeferred = null
+        sessionKeys = null
+        activePeerAddress = null
+        setUsingRelay(false, "endCallInternal")
+        txControlSeq.set(1L)
+        txAudioSeq.set(1L)
+        rxControlWindow.reset()
+        rxAudioWindow.reset()
+        val (ephPriv, ephPub) = CallCrypto.generateEphemeralKeyPair()
+        localEphPriv = ephPriv
+        localEphPub = ephPub
     }
 
     private fun buildSessionHeader(type: Byte, sessionId: ByteArray, seq: Long): ByteArray {

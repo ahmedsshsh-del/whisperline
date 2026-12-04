@@ -239,6 +239,7 @@ class CallForegroundService : Service() {
             }
             onIncomingRing = {
                 Log.d(TAG, "onIncomingRing: wake locks + ringtone + notification (peer=${_uiState.value.pairedPeer?.label})")
+                resetEndedJob?.cancel()
                 presenceRefreshJob?.cancel()
                 isBackgroundListening = false
                 acquireWakeLock()
@@ -373,6 +374,7 @@ class CallForegroundService : Service() {
         presenceRefreshJob = serviceScope.launch {
             if (!forceFull && transport.relayConnected.value) {
                 Log.d(TAG, "refreshPresence: relay connected on periodic tick, skipping STUN/UPnP/DHT")
+                transport.resetToIdle()
                 updateUiState {
                     it.copy(
                         dhtStatus = "Relay Connected • Standby",
@@ -716,6 +718,7 @@ class CallForegroundService : Service() {
         resetEndedJob = serviceScope.launch {
             delay(2000L)
             if (_uiState.value.callState == CallConnectionState.ENDED) {
+                transport.resetToIdle()
                 updateUiState { it.copy(callState = CallConnectionState.IDLE, callDurationSec = 0L) }
                 if (_uiState.value.pairedPeer != null) {
                     refreshPresence()
