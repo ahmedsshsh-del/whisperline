@@ -12,6 +12,7 @@ import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.net.ConnectivityManager
 import android.net.Network
+import android.net.wifi.WifiManager
 import android.os.Binder
 import android.os.Build
 import android.os.IBinder
@@ -101,6 +102,8 @@ class CallForegroundService : Service() {
     private lateinit var ringtonePlayer: RingtonePlayer
     private lateinit var notificationManager: NotificationManager
     private var wakeLock: PowerManager.WakeLock? = null
+    private var screenWakeLock: PowerManager.WakeLock? = null
+    private var wifiLock: WifiManager.WifiLock? = null
 
     private val _uiState = MutableStateFlow(WhisperUiState())
     val uiState: StateFlow<WhisperUiState> = _uiState.asStateFlow()
@@ -146,7 +149,27 @@ class CallForegroundService : Service() {
         createNotificationChannels()
 
         val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
-        wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "WhisperLine::CallWakeLock")
+        wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "WhisperLine::CallWakeLock").apply {
+            setReferenceCounted(false)
+        }
+        @Suppress("DEPRECATION")
+        screenWakeLock = pm.newWakeLock(
+            PowerManager.SCREEN_BRIGHT_WAKE_LOCK or PowerManager.ACQUIRE_CAUSES_WAKEUP,
+            "WhisperLine::IncomingScreenWake"
+        ).apply {
+            setReferenceCounted(false)
+        }
+
+        val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
+        val wifiMode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            WifiManager.WIFI_MODE_FULL_LOW_LATENCY
+        } else {
+            @Suppress("DEPRECATION")
+            WifiManager.WIFI_MODE_FULL_HIGH_PERF
+        }
+        wifiLock = wm?.createWifiLock(wifiMode, "WhisperLine::WifiLock")?.apply {
+            setReferenceCounted(false)
+        }
 
         identityManager = IdentityManager(this)
         ringtonePlayer = RingtonePlayer(this)
@@ -200,7 +223,9 @@ class CallForegroundService : Service() {
         ringtonePlayer.stopAll()
         voiceEngine.stop()
         transport.close()
+        releaseScreenWakeLock()
         releaseWakeLock()
+        releaseWifiLock()
         serviceScope.cancel()
         CallServiceHolder.detach(this)
         super.onDestroy()
@@ -216,6 +241,8 @@ class CallForegroundService : Service() {
                 Log.d(TAG, "onIncomingRing: incoming call from ${_uiState.value.pairedPeer?.label}")
                 presenceRefreshJob?.cancel()
                 isBackgroundListening = false
+                acquireWakeLock()
+                acquireScreenWakeLock()
                 updateUiState {
                     it.copy(
                         callState = CallConnectionState.RINGING_IN,
@@ -253,6 +280,7 @@ class CallForegroundService : Service() {
                 when (connState) {
                     CallConnectionState.RINGING_OUT -> ringtonePlayer.startOutgoingRingback()
                     CallConnectionState.CONNECTED -> {
+                        releaseScreenWakeLock()
                         ringtonePlayer.stopAll()
                         notificationManager.cancel(NOTIFICATION_ID_INCOMING)
                         startActiveCallAudio()
@@ -304,6 +332,7 @@ class CallForegroundService : Service() {
         updateUiState { it.copy(errorMessage = null) }
         identityManager.savePairedPeer(peer)
         reloadIdentityState()
+        acquireWifiLock()
         startPresenceLoop()
         return true
     }
@@ -312,6 +341,7 @@ class CallForegroundService : Service() {
         Log.d(TAG, "unpair: clearing paired peer")
         presenceLoopJob?.cancel()
         presenceRefreshJob?.cancel()
+        releaseWifiLock()
         if (_uiState.value.callState != CallConnectionState.IDLE &&
             _uiState.value.callState != CallConnectionState.ENDED
         ) {
@@ -503,6 +533,7 @@ class CallForegroundService : Service() {
 
     fun acceptIncomingCall() {
         Log.d(TAG, "acceptIncomingCall")
+        releaseScreenWakeLock()
         ringtonePlayer.stopAll()
         notificationManager.cancel(NOTIFICATION_ID_INCOMING)
         isBackgroundListening = false
@@ -514,6 +545,8 @@ class CallForegroundService : Service() {
 
     fun rejectIncomingCall() {
         Log.d(TAG, "rejectIncomingCall")
+        releaseScreenWakeLock()
+        releaseWakeLock()
         ringtonePlayer.stopAll()
         notificationManager.cancel(NOTIFICATION_ID_INCOMING)
         isBackgroundListening = false
@@ -526,6 +559,7 @@ class CallForegroundService : Service() {
         Log.d(TAG, "hangup")
         outgoingCallJob?.cancel()
         outgoingCallJob = null
+        releaseScreenWakeLock()
         ringtonePlayer.stopAll()
         notificationManager.cancel(NOTIFICATION_ID_INCOMING)
         isBackgroundListening = false
@@ -533,6 +567,7 @@ class CallForegroundService : Service() {
             transport.hangup()
         }
         stopActiveCallAudio()
+        releaseWakeLock()
     }
 
     fun toggleMute() {
@@ -590,6 +625,7 @@ class CallForegroundService : Service() {
     }
 
     private fun startPresenceLoop() {
+        acquireWifiLock()
         presenceLoopJob?.cancel()
         presenceLoopJob = serviceScope.launch {
             var isFirstTick = true
@@ -663,7 +699,9 @@ class CallForegroundService : Service() {
 
     private fun handleCallEnded(reason: String) {
         notificationManager.cancel(NOTIFICATION_ID_INCOMING)
+        releaseScreenWakeLock()
         stopActiveCallAudio()
+        releaseWakeLock()
         isBackgroundListening = false
         updateUiState {
             it.copy(
@@ -708,6 +746,42 @@ class CallForegroundService : Service() {
         try {
             if (wakeLock?.isHeld == true) {
                 wakeLock?.release()
+            }
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun acquireScreenWakeLock() {
+        try {
+            if (screenWakeLock?.isHeld == false) {
+                screenWakeLock?.acquire(10_000L)
+            }
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun releaseScreenWakeLock() {
+        try {
+            if (screenWakeLock?.isHeld == true) {
+                screenWakeLock?.release()
+            }
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun acquireWifiLock() {
+        try {
+            if (wifiLock?.isHeld == false) {
+                wifiLock?.acquire()
+            }
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun releaseWifiLock() {
+        try {
+            if (wifiLock?.isHeld == true) {
+                wifiLock?.release()
             }
         } catch (_: Exception) {
         }

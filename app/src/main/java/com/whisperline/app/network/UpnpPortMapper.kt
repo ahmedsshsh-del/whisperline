@@ -30,6 +30,7 @@ object UpnpPortMapper {
     private const val SSDP_ADDRESS = "239.255.255.250"
     private const val SSDP_PORT = 1900
     private const val SSDP_TIMEOUT_MS = 2500
+    private const val SSDP_AFTER_FIRST_MS = 400L
     private const val HTTP_TIMEOUT_MS = 2000
 
     private val SEARCH_TARGETS = listOf(
@@ -137,7 +138,7 @@ object UpnpPortMapper {
                 }
             }
 
-            val deadline = System.currentTimeMillis() + SSDP_TIMEOUT_MS
+            var deadline = System.currentTimeMillis() + SSDP_TIMEOUT_MS
             val buffer = ByteArray(2048)
             while (System.currentTimeMillis() < deadline) {
                 val remaining = (deadline - System.currentTimeMillis()).toInt().coerceAtLeast(1)
@@ -149,7 +150,14 @@ object UpnpPortMapper {
                     val match = LOCATION_REGEX.find(response)
                     val location = match?.groupValues?.getOrNull(1)?.trim()
                     if (!location.isNullOrEmpty()) {
+                        val wasEmpty = locations.isEmpty()
                         locations.add(location)
+                        if (wasEmpty) {
+                            val graceDeadline = System.currentTimeMillis() + SSDP_AFTER_FIRST_MS
+                            if (graceDeadline < deadline) {
+                                deadline = graceDeadline
+                            }
+                        }
                     }
                 } catch (_: SocketTimeoutException) {
                     break

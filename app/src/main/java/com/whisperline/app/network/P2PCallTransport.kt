@@ -573,7 +573,7 @@ class P2PCallTransport(
             prepareSession(peer, initiator = true)
             _state.value = CallConnectionState.DISCOVERING
 
-            val localEndpoint = discoverLocalEndpoint()
+            val localEndpoint = latestLocalEndpoint ?: discoverLocalEndpoint()
             ensureActive()
             latestLocalEndpoint = localEndpoint
             val secret = pairingSecret ?: return@withContext false
@@ -609,12 +609,16 @@ class P2PCallTransport(
                     peerRecord = lanPeerRecord
                     lastKnownPeerRecord = lanPeerRecord
                     _state.value = CallConnectionState.PUNCHING
-                    directReady = performHolePunch(lanPeerRecord)
+                    directReady = if (hasRelayConfigured()) {
+                        withTimeoutOrNull(1_200L) { performHolePunch(lanPeerRecord) } == true
+                    } else {
+                        performHolePunch(lanPeerRecord)
+                    }
                     ensureActive()
                 } else if (_relayConnected.value && localEndpoint?.isSymmetricNat == true) {
                     Log.i(TAG, "startOutgoingCall: symmetric NAT with connected relay, skipping DHT/hole punch for immediate relay fallback")
                 } else if (hasRelayConfigured()) {
-                    val directResult = withTimeoutOrNull(3_000L) {
+                    val directResult = withTimeoutOrNull(1_500L) {
                         val fetched = fetchPeerEndpointWithRetry(peer, secret)
                         ensureActive()
                         if (fetched != null) {
