@@ -5,6 +5,7 @@ import android.content.Context
 import android.content.pm.PackageManager
 import android.media.AudioAttributes
 import android.media.AudioDeviceInfo
+import android.media.AudioFocusRequest
 import android.media.AudioFormat
 import android.media.AudioManager
 import android.media.AudioRecord
@@ -23,6 +24,7 @@ import io.github.jaredmdobson.concentus.OpusEncoder
 import io.github.jaredmdobson.concentus.OpusSignal
 import java.util.TreeMap
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.locks.LockSupport
 
 /**
  * Full-duplex 16 kHz mono Opus voice engine backed by [AudioRecord], [AudioTrack],
@@ -59,6 +61,7 @@ class VoiceEngine(
     private var targetBufferFrames = 3
 
     private var previousAudioMode: Int = AudioManager.MODE_NORMAL
+    private var audioFocusRequest: AudioFocusRequest? = null
 
     @Synchronized
     fun start(onEncodedFrame: (ByteArray) -> Unit) {
@@ -76,6 +79,24 @@ class VoiceEngine(
             Log.d(TAG, "start: initializing VoiceEngine (sampleRate=$SAMPLE_RATE, bitrate=$BITRATE_BPS)")
             previousAudioMode = audioManager.mode
             audioManager.mode = AudioManager.MODE_IN_COMMUNICATION
+            val focusReq = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_EXCLUSIVE)
+                .setAudioAttributes(
+                    AudioAttributes.Builder()
+                        .setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION)
+                        .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                        .build()
+                )
+                .setOnAudioFocusChangeListener { change ->
+                    Log.d(TAG, "Audio focus changed: $change")
+                }
+                .build()
+            val focusResult = audioManager.requestAudioFocus(focusReq)
+            if (focusResult == AudioManager.AUDIOFOCUS_REQUEST_GRANTED) {
+                audioFocusRequest = focusReq
+                Log.d(TAG, "start: audio focus granted (AUDIOFOCUS_GAIN_TRANSIENT_EXCLUSIVE)")
+            } else {
+                Log.w(TAG, "start: audio focus not granted (result=$focusResult)")
+            }
             applySpeakerphoneRouting(speakerOn.get())
 
             val opusEncoder = OpusEncoder(SAMPLE_RATE, CHANNELS, OpusApplication.OPUS_APPLICATION_VOIP).apply {
@@ -94,6 +115,7 @@ class VoiceEngine(
             if (record.state != AudioRecord.STATE_INITIALIZED) {
                 Log.e(TAG, "start: AudioRecord failed to initialize (state=${record.state})")
                 record.release()
+                cleanupAudioRoutingAndFocus()
                 onError?.invoke("Failed to initialize microphone AudioRecord.")
                 return
             }
@@ -106,6 +128,7 @@ class VoiceEngine(
                 releaseAudioEffects()
                 record.release()
                 track.release()
+                cleanupAudioRoutingAndFocus()
                 onError?.invoke("Failed to initialize speaker AudioTrack.")
                 return
             }
@@ -131,8 +154,10 @@ class VoiceEngine(
                 val pcmOut = ShortArray(FRAME_SAMPLES)
                 var consecutiveLost = 0
                 var goodFramesSinceLoss = 0
+                var wasPlayoutStarted = false
+                var nextFrameNs = System.nanoTime()
 
-                while (running.get()) {
+                while (running.get() && !Thread.currentThread().isInterrupted) {
                     var started: Boolean
                     var packet: ByteArray? = null
                     var nextPacket: ByteArray? = null
@@ -140,7 +165,13 @@ class VoiceEngine(
                     synchronized(jitterLock) {
                         started = playoutStarted
                         if (started) {
-                            if (jitterBuffer.size > targetBufferFrames + 4) {
+                            while (jitterBuffer.isNotEmpty() && jitterBuffer.firstKey() < nextPlaySeq) {
+                                jitterBuffer.pollFirstEntry()
+                            }
+                            if (jitterBuffer.isNotEmpty() && nextPlaySeq < jitterBuffer.firstKey() - MAX_STORED_FRAMES) {
+                                nextPlaySeq = jitterBuffer.firstKey()
+                            }
+                            while (jitterBuffer.size > targetBufferFrames + 4) {
                                 jitterBuffer.pollFirstEntry()
                                 if (jitterBuffer.isNotEmpty()) {
                                     nextPlaySeq = jitterBuffer.firstKey()
@@ -153,17 +184,29 @@ class VoiceEngine(
                             nextPlaySeq++
                             if (packet == null && jitterBuffer.isEmpty() && consecutiveLost >= 8) {
                                 playoutStarted = false
+                                consecutiveLost = 0
+                                goodFramesSinceLoss = 0
                             }
                         }
                     }
 
                     if (!started) {
+                        wasPlayoutStarted = false
+                        consecutiveLost = 0
+                        goodFramesSinceLoss = 0
                         try {
                             Thread.sleep(10L)
                         } catch (_: InterruptedException) {
                             break
                         }
                         continue
+                    }
+
+                    if (!wasPlayoutStarted) {
+                        wasPlayoutStarted = true
+                        consecutiveLost = 0
+                        goodFramesSinceLoss = 0
+                        nextFrameNs = System.nanoTime()
                     }
 
                     val decodedSamples = synchronized(decoderLock) {
@@ -218,20 +261,30 @@ class VoiceEngine(
                     }
 
                     if (decodedSamples > 0) {
-                        val written = synchronized(trackLock) {
-                            if (!running.get()) return@synchronized 0
-                            val t = audioTrack ?: return@synchronized 0
-                            try {
-                                t.write(pcmOut, 0, decodedSamples, AudioTrack.WRITE_BLOCKING)
+                        val track = synchronized(trackLock) {
+                            if (!running.get()) null else audioTrack
+                        }
+                        if (track != null) {
+                            val written = try {
+                                track.write(pcmOut, 0, decodedSamples, AudioTrack.WRITE_BLOCKING)
+                            } catch (e: IllegalStateException) {
+                                Log.w(TAG, "AudioTrack.write IllegalStateException: ${e.message}")
+                                0
                             } catch (e: Exception) {
                                 Log.w(TAG, "AudioTrack.write threw exception: ${e.message}")
                                 AudioTrack.ERROR_DEAD_OBJECT
                             }
+                            if (written < 0 && running.get()) {
+                                Log.w(TAG, "AudioTrack.write returned $written; recreating AudioTrack")
+                                recreateAudioTrack()
+                            }
                         }
-                        if (written < 0) {
-                            Log.w(TAG, "AudioTrack.write returned $written; recreating AudioTrack")
-                            recreateAudioTrack()
-                        }
+                    }
+
+                    nextFrameNs += 20_000_000L
+                    val remainingNs = nextFrameNs - System.nanoTime()
+                    if (remainingNs > 0L) {
+                        LockSupport.parkNanos(remainingNs)
                     }
                 }
             }, "WhisperLine-AudioPlayback").apply { start() }
@@ -243,7 +296,7 @@ class VoiceEngine(
                 var currentRecord = record
                 var retryCount = 0
 
-                while (running.get()) {
+                while (running.get() && !Thread.currentThread().isInterrupted) {
                     val read = try {
                         currentRecord.read(pcmBuffer, 0, FRAME_SAMPLES, AudioRecord.READ_BLOCKING)
                     } catch (e: Exception) {
@@ -344,29 +397,40 @@ class VoiceEngine(
         Log.d(TAG, "stop: stopping VoiceEngine")
         running.set(false)
 
+        try {
+            synchronized(recordLock) {
+                audioRecord?.stop()
+            }
+        } catch (_: Exception) {
+        }
+        try {
+            synchronized(trackLock) {
+                audioTrack?.pause()
+                audioTrack?.flush()
+                audioTrack?.stop()
+            }
+        } catch (_: Exception) {
+        }
+
         val thread = captureThread
         captureThread = null
-        if (thread != null && thread != Thread.currentThread()) {
-            try {
-                thread.join(300L)
-            } catch (_: InterruptedException) {
-            }
-        }
-
         val playThread = playbackThread
         playbackThread = null
-        if (playThread != null && playThread != Thread.currentThread()) {
+
+        thread?.interrupt()
+        playThread?.interrupt()
+
+        if (thread != null && thread != Thread.currentThread()) {
             try {
-                playThread.join(300L)
+                thread.join(1000L)
             } catch (_: InterruptedException) {
             }
         }
-
-        synchronized(jitterLock) {
-            jitterBuffer.clear()
-            playoutStarted = false
-            nextPlaySeq = -1L
-            targetBufferFrames = 3
+        if (playThread != null && playThread != Thread.currentThread()) {
+            try {
+                playThread.join(1000L)
+            } catch (_: InterruptedException) {
+            }
         }
 
         synchronized(recordLock) {
@@ -377,11 +441,30 @@ class VoiceEngine(
             releaseAudioTrackLocked()
         }
 
+        synchronized(jitterLock) {
+            jitterBuffer.clear()
+            playoutStarted = false
+            nextPlaySeq = -1L
+            targetBufferFrames = 3
+        }
+
         encoder = null
         synchronized(decoderLock) {
             decoder = null
         }
 
+        cleanupAudioRoutingAndFocus()
+    }
+
+    private fun cleanupAudioRoutingAndFocus() {
+        audioFocusRequest?.let { req ->
+            try {
+                audioManager.abandonAudioFocusRequest(req)
+            } catch (e: Exception) {
+                Log.w(TAG, "cleanupAudioRoutingAndFocus: failed to abandon audio focus: ${e.message}")
+            }
+            audioFocusRequest = null
+        }
         try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
                 audioManager.clearCommunicationDevice()
@@ -391,7 +474,7 @@ class VoiceEngine(
             }
             audioManager.mode = previousAudioMode
         } catch (e: Exception) {
-            Log.w(TAG, "stop: failed to restore audio mode: ${e.message}")
+            Log.w(TAG, "cleanupAudioRoutingAndFocus: failed to restore audio mode: ${e.message}")
         }
     }
 

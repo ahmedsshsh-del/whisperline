@@ -33,6 +33,7 @@ class RingtonePlayer(private val context: Context) {
     private val mainHandler = Handler(Looper.getMainLooper())
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val lock = Any()
+    private val ringbackLock = Any()
 
     private var mediaPlayer: MediaPlayer? = null
     private var audioFocusRequest: AudioFocusRequest? = null
@@ -135,17 +136,27 @@ class RingtonePlayer(private val context: Context) {
         ringbackJob = scope.launch {
             var tg: ToneGenerator? = null
             try {
-                tg = ToneGenerator(AudioManager.STREAM_VOICE_CALL, 55)
-                synchronized(lock) {
-                    toneGenerator = tg
-                }
+                val created = synchronized(ringbackLock) {
+                    if (!isActive) return@synchronized null
+                    ToneGenerator(AudioManager.STREAM_VOICE_CALL, 55).also {
+                        toneGenerator = it
+                    }
+                } ?: return@launch
+                tg = created
                 Log.d(TAG, "startOutgoingRingback: started ringback loop")
                 while (isActive) {
-                    tg.startTone(ToneGenerator.TONE_SUP_RINGTONE, 1500)
+                    synchronized(ringbackLock) {
+                        if (!isActive || toneGenerator !== created) return@synchronized
+                        created.startTone(ToneGenerator.TONE_SUP_RINGTONE, 1500)
+                    }
                     delay(1500L)
-                    try {
-                        tg.stopTone()
-                    } catch (_: Exception) {
+                    synchronized(ringbackLock) {
+                        if (toneGenerator === created) {
+                            try {
+                                created.stopTone()
+                            } catch (_: Exception) {
+                            }
+                        }
                     }
                     delay(2500L)
                 }
@@ -154,16 +165,16 @@ class RingtonePlayer(private val context: Context) {
             } catch (e: Exception) {
                 Log.w(TAG, "startOutgoingRingback: failed to play ringback tone", e)
             } finally {
-                synchronized(lock) {
-                    try {
-                        tg?.stopTone()
-                    } catch (_: Exception) {
-                    }
-                    try {
-                        tg?.release()
-                    } catch (_: Exception) {
-                    }
-                    if (toneGenerator === tg) {
+                synchronized(ringbackLock) {
+                    if (tg != null && toneGenerator === tg) {
+                        try {
+                            tg.stopTone()
+                        } catch (_: Exception) {
+                        }
+                        try {
+                            tg.release()
+                        } catch (_: Exception) {
+                        }
                         toneGenerator = null
                     }
                 }
@@ -174,6 +185,22 @@ class RingtonePlayer(private val context: Context) {
     fun stopAll() {
         ringbackJob?.cancel()
         ringbackJob = null
+
+        synchronized(ringbackLock) {
+            toneGenerator?.let { tg ->
+                try {
+                    tg.stopTone()
+                } catch (e: Exception) {
+                    Log.w(TAG, "stopAll: error stopping ToneGenerator", e)
+                }
+                try {
+                    tg.release()
+                } catch (e: Exception) {
+                    Log.w(TAG, "stopAll: error releasing ToneGenerator", e)
+                }
+            }
+            toneGenerator = null
+        }
 
         synchronized(lock) {
             mediaPlayer?.let { player ->
@@ -192,20 +219,6 @@ class RingtonePlayer(private val context: Context) {
             }
             mediaPlayer = null
             abandonIncomingAudioFocusLocked()
-
-            toneGenerator?.let { tg ->
-                try {
-                    tg.stopTone()
-                } catch (e: Exception) {
-                    Log.w(TAG, "stopAll: error stopping ToneGenerator", e)
-                }
-                try {
-                    tg.release()
-                } catch (e: Exception) {
-                    Log.w(TAG, "stopAll: error releasing ToneGenerator", e)
-                }
-            }
-            toneGenerator = null
         }
 
         try {

@@ -165,6 +165,10 @@ class P2PCallTransport(
             .build()
     }
 
+    private val wsLock = Any()
+    private val wsAttemptCounter = AtomicLong(0L)
+    private val currentWsAttemptId = AtomicLong(0L)
+
     @Volatile
     private var activeWebSocket: WebSocket? = null
 
@@ -317,12 +321,14 @@ class P2PCallTransport(
         wsReconnectJob?.cancel()
         wsReconnectJob = null
         wsReconnectAttempt.set(0)
-        wsConnecting = false
-        wsOpenDeferred?.complete(false)
-        wsOpenDeferred = null
-        val prev = activeWebSocket
-        activeWebSocket = null
-        activeWsUrl = null
+        val prev = synchronized(wsLock) {
+            currentWsAttemptId.set(wsAttemptCounter.incrementAndGet())
+            wsConnecting = false
+            wsOpenDeferred?.complete(false)
+            wsOpenDeferred = null
+            activeWsUrl = null
+            activeWebSocket.also { activeWebSocket = null }
+        }
         if (prev != null) {
             try {
                 prev.close(1000, "Relay closed")
@@ -393,14 +399,27 @@ class P2PCallTransport(
     private fun ensureWebSocketConnected(forceReconnect: Boolean = false) {
         val url = parseWebSocketUrl(relayAddressString) ?: return
         if (identityManager.getPairedPeer() == null) return
-        val existing = activeWebSocket
-        if (!forceReconnect && existing != null && activeWsUrl == url && (_relayConnected.value || wsConnecting)) {
-            return
+
+        val openDeferred = CompletableDeferred<Boolean>()
+        val existing: WebSocket?
+        val attemptId: Long
+        synchronized(wsLock) {
+            existing = activeWebSocket
+            if (!forceReconnect && existing != null && activeWsUrl == url && (_relayConnected.value || wsConnecting)) {
+                return
+            }
+
+            wsReconnectJob?.cancel()
+            wsReconnectJob = null
+            attemptId = wsAttemptCounter.incrementAndGet()
+            currentWsAttemptId.set(attemptId)
+            activeWebSocket = null
+            _relayConnected.value = false
+            activeWsUrl = url
+            wsConnecting = true
+            wsOpenDeferred = openDeferred
         }
 
-        wsReconnectJob?.cancel()
-        wsReconnectJob = null
-        activeWebSocket = null
         if (existing != null) {
             try {
                 existing.close(1000, "Reconnecting")
@@ -408,49 +427,56 @@ class P2PCallTransport(
             }
         }
 
-        _relayConnected.value = false
-        activeWsUrl = url
-        wsConnecting = true
-        val openDeferred = CompletableDeferred<Boolean>()
-        wsOpenDeferred = openDeferred
-
         val request = try {
             Request.Builder().url(url).build()
         } catch (e: Exception) {
             Log.w(TAG, "Invalid WebSocket relay URL: ${e.message}")
-            wsConnecting = false
+            synchronized(wsLock) {
+                if (attemptId == currentWsAttemptId.get()) {
+                    wsConnecting = false
+                }
+            }
             openDeferred.complete(false)
             return
         }
 
         val listener = object : WebSocketListener() {
             override fun onOpen(webSocket: WebSocket, response: Response) {
-                if (activeWebSocket !== webSocket) {
-                    webSocket.close(1000, null)
-                    return
+                synchronized(wsLock) {
+                    if (attemptId != currentWsAttemptId.get()) {
+                        webSocket.close(1000, null)
+                        return
+                    }
+                    activeWebSocket = webSocket
+                    lastWsActivityMs.set(System.currentTimeMillis())
+                    wsConnecting = false
                 }
                 Log.d(TAG, "WebSocket relay onOpen: $url (code=${response.code})")
-                lastWsActivityMs.set(System.currentTimeMillis())
-                wsConnecting = false
                 openDeferred.complete(true)
                 val regPacket = buildRelayRegPacket()
                 if (regPacket != null) {
                     val sent = webSocket.send(ByteString.of(*regPacket))
                     if (!sent) {
                         Log.w(TAG, "WebSocket relay onOpen: failed to send initial WLRG; closing and scheduling reconnect")
-                        activeWebSocket = null
-                        _relayConnected.value = false
+                        synchronized(wsLock) {
+                            if (attemptId == currentWsAttemptId.get()) {
+                                activeWebSocket = null
+                                _relayConnected.value = false
+                            }
+                        }
                         try {
                             webSocket.close(1000, "WLRG send failed")
                         } catch (_: Exception) {
                         }
-                        scheduleWebSocketReconnect()
+                        if (attemptId == currentWsAttemptId.get()) {
+                            scheduleWebSocketReconnect()
+                        }
                     }
                 }
             }
 
             override fun onMessage(webSocket: WebSocket, bytes: ByteString) {
-                if (activeWebSocket !== webSocket) return
+                if (attemptId != currentWsAttemptId.get()) return
                 lastWsActivityMs.set(System.currentTimeMillis())
                 val data = bytes.toByteArray()
                 if (data.size == 4 && data.contentEquals(RELAY_OK_MAGIC)) {
@@ -463,37 +489,48 @@ class P2PCallTransport(
             }
 
             override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
-                if (activeWebSocket !== webSocket) return
+                synchronized(wsLock) {
+                    if (attemptId != currentWsAttemptId.get()) return
+                    activeWebSocket = null
+                    wsConnecting = false
+                    _relayConnected.value = false
+                }
                 Log.d(TAG, "WebSocket relay closing ($code, reason=$reason)")
-                activeWebSocket = null
-                wsConnecting = false
                 openDeferred.complete(false)
-                _relayConnected.value = false
                 scheduleWebSocketReconnect()
             }
 
             override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
-                if (activeWebSocket !== webSocket) return
+                synchronized(wsLock) {
+                    if (attemptId != currentWsAttemptId.get()) return
+                    activeWebSocket = null
+                    wsConnecting = false
+                    _relayConnected.value = false
+                }
                 Log.w(TAG, "WebSocket relay failure (code=${response?.code}): ${t.message}")
-                activeWebSocket = null
-                wsConnecting = false
                 openDeferred.complete(false)
-                _relayConnected.value = false
                 scheduleWebSocketReconnect()
             }
 
             override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
-                if (activeWebSocket !== webSocket) return
+                synchronized(wsLock) {
+                    if (attemptId != currentWsAttemptId.get()) return
+                    activeWebSocket = null
+                    wsConnecting = false
+                    _relayConnected.value = false
+                }
                 Log.d(TAG, "WebSocket relay closed ($code, reason=$reason)")
-                activeWebSocket = null
-                wsConnecting = false
                 openDeferred.complete(false)
-                _relayConnected.value = false
                 scheduleWebSocketReconnect()
             }
         }
 
-        activeWebSocket = okHttpClient.newWebSocket(request, listener)
+        val newWs = okHttpClient.newWebSocket(request, listener)
+        synchronized(wsLock) {
+            if (attemptId == currentWsAttemptId.get() && (!openDeferred.isCompleted || _relayConnected.value)) {
+                activeWebSocket = newWs
+            }
+        }
     }
 
     private fun sendWebSocketRegistration() {
@@ -1294,9 +1331,9 @@ class P2PCallTransport(
         when (data[2]) {
             PKT_PUNCH -> handlePunch(data, sender)
             PKT_HELLO -> handleHello(data, sender, fromRelay)
-            PKT_HELLO_ACK -> handleHelloAck(data, sender)
-            PKT_CONTROL -> handleControlPacket(data, sender)
-            PKT_AUDIO -> handleAudioPacket(data, sender)
+            PKT_HELLO_ACK -> handleHelloAck(data, sender, fromRelay)
+            PKT_CONTROL -> handleControlPacket(data, sender, fromRelay)
+            PKT_AUDIO -> handleAudioPacket(data, sender, fromRelay)
         }
     }
 
@@ -1369,7 +1406,7 @@ class P2PCallTransport(
         }
     }
 
-    private fun handleHelloAck(data: ByteArray, sender: InetSocketAddress) {
+    private fun handleHelloAck(data: ByteArray, sender: InetSocketAddress, fromRelay: Boolean) {
         val peer = currentPeer ?: return
         val secret = pairingSecret ?: return
         val priv = localEphPriv ?: return
@@ -1378,13 +1415,16 @@ class P2PCallTransport(
             Log.w(TAG, "handleHelloAck: invalid signed key packet from $sender")
             return
         }
-        activePeerAddress = sender
+        setUsingRelay(fromRelay, "handleHelloAck")
+        if (!fromRelay && sender != WS_RELAY_SENTINEL_ADDR) {
+            activePeerAddress = sender
+        }
         punchAckDeferred?.complete(sender)
 
         val shared = CallCrypto.computeSharedSecret(priv, peerEphPub)
         sessionKeys = CallCrypto.deriveSessionKeys(shared, secret, isInitiator = true)
         helloAckDeferred?.complete(Unit)
-        Log.d(TAG, "handleHelloAck: session keys derived as initiator from $sender")
+        Log.d(TAG, "handleHelloAck: session keys derived as initiator from $sender (fromRelay=$fromRelay)")
     }
 
     private fun parseSignedKeyPacket(
@@ -1405,7 +1445,7 @@ class P2PCallTransport(
         return peerEphPub
     }
 
-    private fun handleControlPacket(data: ByteArray, sender: InetSocketAddress) {
+    private fun handleControlPacket(data: ByteArray, sender: InetSocketAddress, fromRelay: Boolean) {
         val keys = sessionKeys ?: return
         if (data.size < SESSION_HEADER_SIZE + 17) return
 
@@ -1422,7 +1462,9 @@ class P2PCallTransport(
 
         if (!rxControlWindow.accept(seq)) return
         if (plaintext.isEmpty()) return
-        activePeerAddress = sender
+        if (!fromRelay && sender != WS_RELAY_SENTINEL_ADDR) {
+            activePeerAddress = sender
+        }
 
         when (plaintext[0]) {
             CTRL_RING -> {
@@ -1453,7 +1495,7 @@ class P2PCallTransport(
         }
     }
 
-    private fun handleAudioPacket(data: ByteArray, sender: InetSocketAddress) {
+    private fun handleAudioPacket(data: ByteArray, sender: InetSocketAddress, fromRelay: Boolean) {
         val keys = sessionKeys ?: return
         if (data.size < SESSION_HEADER_SIZE + 16) return
 
@@ -1469,7 +1511,9 @@ class P2PCallTransport(
         val opusFrame = CallCrypto.aeadDecrypt(keys.rxKey, nonce, ciphertext, aad = header) ?: return
 
         if (!rxAudioWindow.accept(seq)) return
-        activePeerAddress = sender
+        if (!fromRelay && sender != WS_RELAY_SENTINEL_ADDR) {
+            activePeerAddress = sender
+        }
         onAudioFrameReceived?.invoke(seq, opusFrame)
     }
 
