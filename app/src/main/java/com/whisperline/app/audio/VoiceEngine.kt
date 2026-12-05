@@ -11,6 +11,7 @@ import android.media.AudioRecord
 import android.media.AudioTrack
 import android.media.MediaRecorder
 import android.media.audiofx.AcousticEchoCanceler
+import android.media.audiofx.AutomaticGainControl
 import android.media.audiofx.NoiseSuppressor
 import android.os.Build
 import android.os.Process
@@ -20,6 +21,7 @@ import io.github.jaredmdobson.concentus.OpusApplication
 import io.github.jaredmdobson.concentus.OpusDecoder
 import io.github.jaredmdobson.concentus.OpusEncoder
 import io.github.jaredmdobson.concentus.OpusSignal
+import java.util.TreeMap
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
@@ -46,7 +48,15 @@ class VoiceEngine(
     private var audioTrack: AudioTrack? = null
     private var aec: AcousticEchoCanceler? = null
     private var ns: NoiseSuppressor? = null
+    private var agc: AutomaticGainControl? = null
     private var captureThread: Thread? = null
+    private var playbackThread: Thread? = null
+
+    private val jitterLock = Any()
+    private val jitterBuffer = TreeMap<Long, ByteArray>()
+    private var playoutStarted = false
+    private var nextPlaySeq = -1L
+    private var targetBufferFrames = 3
 
     private var previousAudioMode: Int = AudioManager.MODE_NORMAL
 
@@ -70,6 +80,8 @@ class VoiceEngine(
 
             val opusEncoder = OpusEncoder(SAMPLE_RATE, CHANNELS, OpusApplication.OPUS_APPLICATION_VOIP).apply {
                 bitrate = BITRATE_BPS
+                useVBR = true
+                useConstrainedVBR = true
                 useDTX = false
                 useInbandFEC = true
                 packetLossPercent = PACKET_LOSS_PERCENT
@@ -113,6 +125,116 @@ class VoiceEngine(
             record.startRecording()
             track.play()
             Log.d(TAG, "start: VoiceEngine started (useDTX=false)")
+
+            playbackThread = Thread({
+                Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO)
+                val pcmOut = ShortArray(FRAME_SAMPLES)
+                var consecutiveLost = 0
+                var goodFramesSinceLoss = 0
+
+                while (running.get()) {
+                    var started: Boolean
+                    var packet: ByteArray? = null
+                    var nextPacket: ByteArray? = null
+
+                    synchronized(jitterLock) {
+                        started = playoutStarted
+                        if (started) {
+                            if (jitterBuffer.size > targetBufferFrames + 4) {
+                                jitterBuffer.pollFirstEntry()
+                                if (jitterBuffer.isNotEmpty()) {
+                                    nextPlaySeq = jitterBuffer.firstKey()
+                                }
+                            }
+                            packet = jitterBuffer.remove(nextPlaySeq)
+                            if (packet == null) {
+                                nextPacket = jitterBuffer[nextPlaySeq + 1L]
+                            }
+                            nextPlaySeq++
+                            if (packet == null && jitterBuffer.isEmpty() && consecutiveLost >= 8) {
+                                playoutStarted = false
+                            }
+                        }
+                    }
+
+                    if (!started) {
+                        try {
+                            Thread.sleep(10L)
+                        } catch (_: InterruptedException) {
+                            break
+                        }
+                        continue
+                    }
+
+                    val decodedSamples = synchronized(decoderLock) {
+                        val dec = decoder ?: return@synchronized 0
+                        try {
+                            when {
+                                packet != null -> {
+                                    val samples = dec.decode(packet, 0, packet!!.size, pcmOut, 0, FRAME_SAMPLES, false)
+                                    consecutiveLost = 0
+                                    goodFramesSinceLoss++
+                                    if (goodFramesSinceLoss >= 150) {
+                                        goodFramesSinceLoss = 0
+                                        synchronized(jitterLock) {
+                                            if (targetBufferFrames > MIN_JITTER_FRAMES) {
+                                                targetBufferFrames--
+                                            }
+                                        }
+                                    }
+                                    samples
+                                }
+                                nextPacket != null -> {
+                                    val samples = dec.decode(nextPacket, 0, nextPacket!!.size, pcmOut, 0, FRAME_SAMPLES, true)
+                                    consecutiveLost++
+                                    goodFramesSinceLoss = 0
+                                    synchronized(jitterLock) {
+                                        if (targetBufferFrames < MAX_JITTER_FRAMES) {
+                                            targetBufferFrames++
+                                        }
+                                    }
+                                    samples
+                                }
+                                consecutiveLost < 4 -> {
+                                    val samples = dec.decode(null, 0, 0, pcmOut, 0, FRAME_SAMPLES, false)
+                                    consecutiveLost++
+                                    goodFramesSinceLoss = 0
+                                    synchronized(jitterLock) {
+                                        if (targetBufferFrames < MAX_JITTER_FRAMES) {
+                                            targetBufferFrames++
+                                        }
+                                    }
+                                    samples
+                                }
+                                else -> {
+                                    pcmOut.fill(0)
+                                    FRAME_SAMPLES
+                                }
+                            }
+                        } catch (e: Exception) {
+                            Log.w(TAG, "Opus decode error: ${e.message}")
+                            0
+                        }
+                    }
+
+                    if (decodedSamples > 0) {
+                        val written = synchronized(trackLock) {
+                            if (!running.get()) return@synchronized 0
+                            val t = audioTrack ?: return@synchronized 0
+                            try {
+                                t.write(pcmOut, 0, decodedSamples, AudioTrack.WRITE_BLOCKING)
+                            } catch (e: Exception) {
+                                Log.w(TAG, "AudioTrack.write threw exception: ${e.message}")
+                                AudioTrack.ERROR_DEAD_OBJECT
+                            }
+                        }
+                        if (written < 0) {
+                            Log.w(TAG, "AudioTrack.write returned $written; recreating AudioTrack")
+                            recreateAudioTrack()
+                        }
+                    }
+                }
+            }, "WhisperLine-AudioPlayback").apply { start() }
 
             captureThread = Thread({
                 Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO)
@@ -188,32 +310,20 @@ class VoiceEngine(
         }
     }
 
-    fun onIncomingOpusFrame(opusBytes: ByteArray) {
+    fun onIncomingOpusFrame(seq: Long, opusBytes: ByteArray) {
         if (!running.get() || opusBytes.isEmpty()) return
-        val pcmOut = ShortArray(FRAME_SAMPLES)
-        val decodedSamples = synchronized(decoderLock) {
-            val dec = decoder ?: return
-            try {
-                dec.decode(opusBytes, 0, opusBytes.size, pcmOut, 0, FRAME_SAMPLES, false)
-            } catch (e: Exception) {
-                Log.w(TAG, "Opus decode error: ${e.message}")
-                0
-            }
-        }
-        if (decodedSamples > 0) {
-            val written = synchronized(trackLock) {
-                if (!running.get()) return
-                val track = audioTrack ?: return
-                try {
-                    track.write(pcmOut, 0, decodedSamples, AudioTrack.WRITE_NON_BLOCKING)
-                } catch (e: Exception) {
-                    Log.w(TAG, "AudioTrack.write threw exception: ${e.message}")
-                    AudioTrack.ERROR_DEAD_OBJECT
+        synchronized(jitterLock) {
+            if (playoutStarted && seq < nextPlaySeq) return
+            jitterBuffer[seq] = opusBytes
+            while (jitterBuffer.size > MAX_STORED_FRAMES) {
+                val oldest = jitterBuffer.pollFirstEntry()
+                if (playoutStarted && oldest != null && oldest.key >= nextPlaySeq && jitterBuffer.isNotEmpty()) {
+                    nextPlaySeq = jitterBuffer.firstKey()
                 }
             }
-            if (written < 0) {
-                Log.w(TAG, "AudioTrack.write returned $written; recreating AudioTrack")
-                recreateAudioTrack()
+            if (!playoutStarted && jitterBuffer.size >= targetBufferFrames) {
+                playoutStarted = true
+                nextPlaySeq = jitterBuffer.firstKey()
             }
         }
     }
@@ -241,6 +351,22 @@ class VoiceEngine(
                 thread.join(300L)
             } catch (_: InterruptedException) {
             }
+        }
+
+        val playThread = playbackThread
+        playbackThread = null
+        if (playThread != null && playThread != Thread.currentThread()) {
+            try {
+                playThread.join(300L)
+            } catch (_: InterruptedException) {
+            }
+        }
+
+        synchronized(jitterLock) {
+            jitterBuffer.clear()
+            playoutStarted = false
+            nextPlaySeq = -1L
+            targetBufferFrames = 3
         }
 
         synchronized(recordLock) {
@@ -290,7 +416,7 @@ class VoiceEngine(
             SAMPLE_RATE,
             AudioFormat.CHANNEL_OUT_MONO,
             AudioFormat.ENCODING_PCM_16BIT
-        ).coerceAtLeast(FRAME_SIZE_BYTES * 2)
+        ).coerceAtLeast(FRAME_SIZE_BYTES * 3)
 
         return AudioTrack.Builder()
             .setAudioAttributes(
@@ -323,6 +449,11 @@ class VoiceEngine(
                 enabled = true
             }
         }
+        if (AutomaticGainControl.isAvailable()) {
+            agc = AutomaticGainControl.create(audioSessionId)?.apply {
+                enabled = true
+            }
+        }
     }
 
     private fun releaseAudioEffects() {
@@ -336,6 +467,11 @@ class VoiceEngine(
         } catch (_: Exception) {
         }
         ns = null
+        try {
+            agc?.release()
+        } catch (_: Exception) {
+        }
+        agc = null
     }
 
     private fun releaseAudioRecordLocked() {
@@ -440,9 +576,12 @@ class VoiceEngine(
         const val FRAME_DURATION_MS = 20
         const val FRAME_SAMPLES = 320
         const val FRAME_SIZE_BYTES = FRAME_SAMPLES * 2
-        const val BITRATE_BPS = 16000
-        const val PACKET_LOSS_PERCENT = 5
-        const val COMPLEXITY = 2
+        const val BITRATE_BPS = 20000
+        const val PACKET_LOSS_PERCENT = 10
+        const val COMPLEXITY = 3
+        private const val MIN_JITTER_FRAMES = 2
+        private const val MAX_JITTER_FRAMES = 6
+        private const val MAX_STORED_FRAMES = 18
         private const val MAX_OPUS_PACKET_BYTES = 1275
         private const val MAX_RECORD_RETRIES = 3
         private const val RECORD_RECOVERY_BACKOFF_MS = 150L

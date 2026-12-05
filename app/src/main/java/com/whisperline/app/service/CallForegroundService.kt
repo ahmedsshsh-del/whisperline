@@ -119,6 +119,9 @@ class CallForegroundService : Service() {
     private var audioSendJob: Job? = null
     private var audioSendChannel: Channel<ByteArray>? = null
     private val activeAudioStarted = AtomicBoolean(false)
+    private val rxPacketCounter = java.util.concurrent.atomic.AtomicLong(0L)
+    @Volatile
+    private var lastRxUiUpdateMs: Long = 0L
 
     private var connectivityManager: ConnectivityManager? = null
 
@@ -268,9 +271,17 @@ class CallForegroundService : Service() {
 
     private fun initTransport() {
         transport = P2PCallTransport(identityManager, this).apply {
-            onAudioFrameReceived = { opusFrame ->
-                voiceEngine.onIncomingOpusFrame(opusFrame)
-                updateUiState { it.copy(packetsRx = it.packetsRx + 1L) }
+            onAudioFrameReceived = { seq, opusFrame ->
+                voiceEngine.onIncomingOpusFrame(seq, opusFrame)
+                val pending = rxPacketCounter.incrementAndGet()
+                val now = System.currentTimeMillis()
+                if (pending >= 10L || now - lastRxUiUpdateMs >= 200L) {
+                    val delta = rxPacketCounter.getAndSet(0L)
+                    if (delta > 0L) {
+                        lastRxUiUpdateMs = now
+                        updateUiState { it.copy(packetsRx = it.packetsRx + delta) }
+                    }
+                }
             }
             onIncomingRing = {
                 Log.d(TAG, "onIncomingRing: wake locks + ringtone + notification (peer=${_uiState.value.pairedPeer?.label})")
@@ -694,7 +705,9 @@ class CallForegroundService : Service() {
         acquireWakeLock()
         startForegroundCompat(buildReadyNotification(), includeMic = hasRecordAudioPermission())
 
-        val channel = Channel<ByteArray>(capacity = 3, onBufferOverflow = BufferOverflow.DROP_OLDEST)
+        rxPacketCounter.set(0L)
+        lastRxUiUpdateMs = 0L
+        val channel = Channel<ByteArray>(capacity = 8, onBufferOverflow = BufferOverflow.DROP_OLDEST)
         audioSendChannel?.close()
         audioSendChannel = channel
         audioSendJob?.cancel()

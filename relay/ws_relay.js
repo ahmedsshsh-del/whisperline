@@ -55,9 +55,14 @@ const server = http.createServer((req, res) => {
   res.end("Not Found");
 });
 
-const wss = new WebSocketServer({ server });
+server.on("connection", (socket) => {
+  socket.setNoDelay(true);
+});
 
-wss.on("connection", (ws) => {
+const wss = new WebSocketServer({ server, perMessageDeflate: false });
+
+wss.on("connection", (ws, req) => {
+  req?.socket?.setNoDelay?.(true);
   ws.isAlive = true;
   ws.on("pong", () => {
     ws.isAlive = true;

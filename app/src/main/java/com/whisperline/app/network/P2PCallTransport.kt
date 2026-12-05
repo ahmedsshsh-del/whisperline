@@ -81,7 +81,7 @@ class P2PCallTransport(
     private val _isUsingRelay = MutableStateFlow(false)
     val isUsingRelay: StateFlow<Boolean> = _isUsingRelay.asStateFlow()
 
-    var onAudioFrameReceived: ((ByteArray) -> Unit)? = null
+    var onAudioFrameReceived: ((Long, ByteArray) -> Unit)? = null
     var onIncomingRing: (() -> Unit)? = null
     var onCallAccepted: (() -> Unit)? = null
     var onCallRejected: (() -> Unit)? = null
@@ -132,7 +132,35 @@ class P2PCallTransport(
     private var wsReconnectJob: Job? = null
 
     private val okHttpClient: OkHttpClient by lazy {
+        val baseFactory = javax.net.SocketFactory.getDefault()
+        val noDelayFactory = object : javax.net.SocketFactory() {
+            override fun createSocket(): java.net.Socket =
+                baseFactory.createSocket().apply { tcpNoDelay = true }
+
+            override fun createSocket(host: String, port: Int): java.net.Socket =
+                baseFactory.createSocket(host, port).apply { tcpNoDelay = true }
+
+            override fun createSocket(
+                host: String,
+                port: Int,
+                localHost: java.net.InetAddress,
+                localPort: Int,
+            ): java.net.Socket =
+                baseFactory.createSocket(host, port, localHost, localPort).apply { tcpNoDelay = true }
+
+            override fun createSocket(host: java.net.InetAddress, port: Int): java.net.Socket =
+                baseFactory.createSocket(host, port).apply { tcpNoDelay = true }
+
+            override fun createSocket(
+                address: java.net.InetAddress,
+                port: Int,
+                localAddress: java.net.InetAddress,
+                localPort: Int,
+            ): java.net.Socket =
+                baseFactory.createSocket(address, port, localAddress, localPort).apply { tcpNoDelay = true }
+        }
         OkHttpClient.Builder()
+            .socketFactory(noDelayFactory)
             .pingInterval(WS_PING_INTERVAL_SEC, TimeUnit.SECONDS)
             .build()
     }
@@ -1442,7 +1470,7 @@ class P2PCallTransport(
 
         if (!rxAudioWindow.accept(seq)) return
         activePeerAddress = sender
-        onAudioFrameReceived?.invoke(opusFrame)
+        onAudioFrameReceived?.invoke(seq, opusFrame)
     }
 
     private suspend fun sendControl(ctrlType: Byte) {
