@@ -60,17 +60,17 @@ class UdpSocketRouter(bindPort: Int = 0) : Closeable {
         synchronized(socketLock) {
             val oldSocket = socket
             receiveJob?.cancel()
+            pendingStun.values.forEach { it.cancel() }
+            pendingStun.clear()
+            pendingDht.values.forEach { it.cancel() }
+            pendingDht.clear()
             if (!oldSocket.isClosed) {
                 try {
                     oldSocket.close()
                 } catch (_: Exception) {
                 }
             }
-            val newSocket = DatagramSocket(null).apply {
-                reuseAddress = true
-                soTimeout = 0
-                bind(InetSocketAddress(0))
-            }
+            val newSocket = createSocket(0)
             socket = newSocket
             startReceiveLoop()
             Log.d(TAG, "rebind: new localPort=${newSocket.localPort}")

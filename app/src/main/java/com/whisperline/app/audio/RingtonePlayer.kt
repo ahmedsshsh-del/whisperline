@@ -19,9 +19,11 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import java.util.concurrent.atomic.AtomicLong
 
 /**
  * Plays looping incoming call ringtones (respecting device ringer mode) and
@@ -34,6 +36,7 @@ class RingtonePlayer(private val context: Context) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val lock = Any()
     private val ringbackLock = Any()
+    private val generation = AtomicLong(0L)
 
     private var mediaPlayer: MediaPlayer? = null
     private var audioFocusRequest: AudioFocusRequest? = null
@@ -51,16 +54,19 @@ class RingtonePlayer(private val context: Context) {
     }
 
     fun startIncomingRingtone() {
+        val gen = generation.incrementAndGet()
         if (Looper.myLooper() != Looper.getMainLooper()) {
             Log.d(TAG, "startIncomingRingtone: dispatching to Main looper")
-            mainHandler.post { startIncomingRingtoneInternal() }
+            mainHandler.post { startIncomingRingtoneInternal(gen) }
             return
         }
-        startIncomingRingtoneInternal()
+        startIncomingRingtoneInternal(gen)
     }
 
-    private fun startIncomingRingtoneInternal() {
-        stopAll()
+    private fun startIncomingRingtoneInternal(expectedGen: Long) {
+        if (generation.get() != expectedGen) return
+        stopPlaybackInternal()
+        if (generation.get() != expectedGen) return
 
         val mode = audioManager.ringerMode
         if (mode == AudioManager.RINGER_MODE_SILENT) {
@@ -69,6 +75,7 @@ class RingtonePlayer(private val context: Context) {
         }
 
         if (mode == AudioManager.RINGER_MODE_VIBRATE || mode == AudioManager.RINGER_MODE_NORMAL) {
+            if (generation.get() != expectedGen) return
             startVibration()
         }
 
@@ -90,6 +97,7 @@ class RingtonePlayer(private val context: Context) {
             .build()
 
         synchronized(lock) {
+            if (generation.get() != expectedGen) return
             try {
                 val focusReq = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT)
                     .setAudioAttributes(ringtoneAttrs)
@@ -108,6 +116,11 @@ class RingtonePlayer(private val context: Context) {
                 Log.w(TAG, "startIncomingRingtone: failed to request audio focus", e)
             }
 
+            if (generation.get() != expectedGen) {
+                abandonIncomingAudioFocusLocked()
+                return
+            }
+
             try {
                 val player = MediaPlayer().apply {
                     setAudioAttributes(ringtoneAttrs)
@@ -118,8 +131,16 @@ class RingtonePlayer(private val context: Context) {
                         false
                     }
                     prepare()
-                    start()
                 }
+                if (generation.get() != expectedGen) {
+                    try {
+                        player.release()
+                    } catch (_: Exception) {
+                    }
+                    abandonIncomingAudioFocusLocked()
+                    return
+                }
+                player.start()
                 mediaPlayer = player
                 Log.d(TAG, "startIncomingRingtone: playing $uri")
             } catch (e: Exception) {
@@ -131,22 +152,25 @@ class RingtonePlayer(private val context: Context) {
     }
 
     fun startOutgoingRingback() {
-        stopAll()
+        val gen = generation.incrementAndGet()
+        mainHandler.removeCallbacksAndMessages(null)
+        stopPlaybackInternal()
+        if (generation.get() != gen) return
 
         ringbackJob = scope.launch {
             var tg: ToneGenerator? = null
             try {
                 val created = synchronized(ringbackLock) {
-                    if (!isActive) return@synchronized null
+                    if (!isActive || generation.get() != gen) return@synchronized null
                     ToneGenerator(AudioManager.STREAM_VOICE_CALL, 55).also {
                         toneGenerator = it
                     }
                 } ?: return@launch
                 tg = created
                 Log.d(TAG, "startOutgoingRingback: started ringback loop")
-                while (isActive) {
+                while (isActive && generation.get() == gen) {
                     synchronized(ringbackLock) {
-                        if (!isActive || toneGenerator !== created) return@synchronized
+                        if (!isActive || generation.get() != gen || toneGenerator !== created) return@synchronized
                         created.startTone(ToneGenerator.TONE_SUP_RINGTONE, 1500)
                     }
                     delay(1500L)
@@ -158,6 +182,7 @@ class RingtonePlayer(private val context: Context) {
                             }
                         }
                     }
+                    if (generation.get() != gen) break
                     delay(2500L)
                 }
             } catch (_: CancellationException) {
@@ -183,6 +208,17 @@ class RingtonePlayer(private val context: Context) {
     }
 
     fun stopAll() {
+        generation.incrementAndGet()
+        mainHandler.removeCallbacksAndMessages(null)
+        stopPlaybackInternal()
+    }
+
+    fun destroy() {
+        stopAll()
+        scope.cancel()
+    }
+
+    private fun stopPlaybackInternal() {
         ringbackJob?.cancel()
         ringbackJob = null
 

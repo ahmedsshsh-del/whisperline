@@ -11,6 +11,7 @@ import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.withContext
 import java.io.ByteArrayOutputStream
+import java.net.Inet4Address
 import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.security.SecureRandom
@@ -88,8 +89,8 @@ class DhtClient(
         pairingSecret: ByteArray
     ): Boolean = withContext(Dispatchers.IO) {
         val dhtSalt = deriveDhtSalt(pairingSecret)
-        val recordKey = deriveRecordKey(pairingSecret)
         val myEdPub = identityManager.getMyEd25519PublicKey()
+        val recordKey = deriveRecordKey(pairingSecret, myEdPub)
         val target = computeBep44Target(myEdPub, dhtSalt)
 
         val lookup = iterativeGet(
@@ -116,12 +117,17 @@ class DhtClient(
             timestamp = System.currentTimeMillis()
         )
 
-        val encrypted = CallCrypto.aeadEncrypt(
+        val nonce = ByteArray(NONCE_SIZE).also { random.nextBytes(it) }
+        val ciphertext = CallCrypto.aeadEncrypt(
             key32 = recordKey,
-            nonce12 = seqNonce(seq),
+            nonce12 = nonce,
             plaintext = record.toBencodeBytes(),
             aad = dhtSalt
         )
+        val encrypted = ByteArray(NONCE_SIZE + ciphertext.size).apply {
+            System.arraycopy(nonce, 0, this, 0, NONCE_SIZE)
+            System.arraycopy(ciphertext, 0, this, NONCE_SIZE, ciphertext.size)
+        }
 
         val signBuffer = buildBep44SignBuffer(dhtSalt, seq, encrypted)
         val signature = identityManager.signEd25519(signBuffer)
@@ -160,7 +166,7 @@ class DhtClient(
         pairingSecret: ByteArray
     ): PeerEndpointRecord? = withContext(Dispatchers.IO) {
         val dhtSalt = deriveDhtSalt(pairingSecret)
-        val recordKey = deriveRecordKey(pairingSecret)
+        val recordKey = deriveRecordKey(pairingSecret, peer.ed25519Pub)
         val target = computeBep44Target(peer.ed25519Pub, dhtSalt)
 
         val lookup = iterativeGet(
@@ -278,10 +284,15 @@ class DhtClient(
                     if (!CallCrypto.verifyEd25519(expectedPubKey, signBuf, sigBytes)) {
                         continue
                     }
+                    if (vBytes.size < NONCE_SIZE + 16) {
+                        continue
+                    }
+                    val nonce = vBytes.copyOfRange(0, NONCE_SIZE)
+                    val ciphertext = vBytes.copyOfRange(NONCE_SIZE, vBytes.size)
                     val plaintext = CallCrypto.aeadDecrypt(
                         key32 = recordKey,
-                        nonce12 = seqNonce(seq),
-                        ciphertext = vBytes,
+                        nonce12 = nonce,
+                        ciphertext = ciphertext,
                         aad = dhtSalt
                     ) ?: continue
 
@@ -392,7 +403,8 @@ class DhtClient(
         BOOTSTRAP_NODES.map { (host, port) ->
             async(Dispatchers.IO) {
                 try {
-                    val addr = InetAddress.getByName(host)
+                    val addr = InetAddress.getAllByName(host).firstOrNull { it is Inet4Address }
+                        ?: return@async null
                     DhtNode(id = null, address = InetSocketAddress(addr, port))
                 } catch (_: Exception) {
                     null
@@ -453,6 +465,7 @@ class DhtClient(
         private const val K = 8
         private const val MAX_PUT_TARGETS = 8
         private const val RPC_TIMEOUT_MS = 1800L
+        private const val NONCE_SIZE = 12
 
         private val DHT_SALT_LABEL = "wl-dht-salt-v1".toByteArray(Charsets.UTF_8)
         private val DHT_RECORD_LABEL = "wl-dht-record-v1".toByteArray(Charsets.UTF_8)
@@ -471,11 +484,14 @@ class DhtClient(
                 length = 16
             )
 
-        fun deriveRecordKey(pairingSecret: ByteArray): ByteArray =
+        fun deriveRecordKey(
+            pairingSecret: ByteArray,
+            publisherEdPub: ByteArray = ByteArray(0)
+        ): ByteArray =
             CallCrypto.hkdfSha256(
                 ikm = pairingSecret,
                 salt = DHT_RECORD_LABEL,
-                info = ByteArray(0),
+                info = publisherEdPub,
                 length = 32
             )
 

@@ -20,6 +20,7 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -120,6 +121,7 @@ class P2PCallTransport(
     private val txControlSeq = AtomicLong(1L)
     private val txAudioSeq = AtomicLong(1L)
     private val lastPunchEchoMs = AtomicLong(0L)
+    private val lastPeerActivityMs = AtomicLong(0L)
     private val rxControlWindow = ReplayWindow()
     private val rxAudioWindow = ReplayWindow()
 
@@ -171,6 +173,9 @@ class P2PCallTransport(
 
     @Volatile
     private var activeWebSocket: WebSocket? = null
+
+    @Volatile
+    private var pendingWebSocket: WebSocket? = null
 
     @Volatile
     private var activeWsUrl: String? = null
@@ -321,17 +326,25 @@ class P2PCallTransport(
         wsReconnectJob?.cancel()
         wsReconnectJob = null
         wsReconnectAttempt.set(0)
-        val prev = synchronized(wsLock) {
+        val (prevActive, prevPending) = synchronized(wsLock) {
             currentWsAttemptId.set(wsAttemptCounter.incrementAndGet())
             wsConnecting = false
             wsOpenDeferred?.complete(false)
             wsOpenDeferred = null
             activeWsUrl = null
-            activeWebSocket.also { activeWebSocket = null }
+            val active = activeWebSocket.also { activeWebSocket = null }
+            val pending = pendingWebSocket.also { pendingWebSocket = null }
+            active to pending
         }
-        if (prev != null) {
+        if (prevActive != null) {
             try {
-                prev.close(1000, "Relay closed")
+                prevActive.close(1000, "Relay closed")
+            } catch (_: Exception) {
+            }
+        }
+        if (prevPending != null && prevPending !== prevActive) {
+            try {
+                prevPending.close(1000, "Relay closed")
             } catch (_: Exception) {
             }
         }
@@ -347,6 +360,9 @@ class P2PCallTransport(
     }
 
     private fun scheduleWebSocketReconnect() {
+        synchronized(wsLock) {
+            if (wsConnecting) return
+        }
         if (wsReconnectJob?.isActive == true) return
         val url = parseWebSocketUrl(relayAddressString) ?: return
         if (identityManager.getPairedPeer() == null) return
@@ -379,18 +395,31 @@ class P2PCallTransport(
         if (!hasRelayConfigured()) return
         if (parseWebSocketUrl(relayAddressString) == null) return
         if (identityManager.getPairedPeer() == null) return
+        if (synchronized(wsLock) { activeWebSocket == null && wsConnecting }) {
+            return
+        }
         val ws = activeWebSocket
-        val stale = System.currentTimeMillis() - lastWsActivityMs.get() > WS_ACTIVITY_STALE_MS
-        if (ws == null || !_relayConnected.value || stale) {
-            Log.d(TAG, "verifyOrReconnectRelay: reconnecting (wsNull=${ws == null}, connected=${_relayConnected.value}, stale=$stale)")
-            wsConnecting = false
+        if (ws == null || !_relayConnected.value) {
+            Log.d(TAG, "verifyOrReconnectRelay: reconnecting (wsNull=${ws == null}, connected=${_relayConnected.value})")
             ensureWebSocketConnected(forceReconnect = true)
-        } else {
-            val regPacket = buildRelayRegPacket() ?: return
-            val sent = ws.send(ByteString.of(*regPacket))
-            if (!sent) {
-                Log.w(TAG, "verifyOrReconnectRelay: WLRG send returned false, forcing reconnect")
-                wsConnecting = false
+            return
+        }
+        val regPacket = buildRelayRegPacket() ?: return
+        val beforeMs = lastWsActivityMs.get()
+        val sent = ws.send(ByteString.of(*regPacket))
+        if (!sent) {
+            Log.w(TAG, "verifyOrReconnectRelay: WLRG send returned false, forcing reconnect")
+            ensureWebSocketConnected(forceReconnect = true)
+            return
+        }
+        scope.launch {
+            val deadline = System.currentTimeMillis() + WS_PROBE_TIMEOUT_MS
+            while (isActive && System.currentTimeMillis() < deadline) {
+                if (lastWsActivityMs.get() > beforeMs) return@launch
+                delay(250L)
+            }
+            if (activeWebSocket === ws && lastWsActivityMs.get() <= beforeMs) {
+                Log.w(TAG, "verifyOrReconnectRelay: no WLOK within ${WS_PROBE_TIMEOUT_MS}ms, forcing reconnect")
                 ensureWebSocketConnected(forceReconnect = true)
             }
         }
@@ -401,11 +430,17 @@ class P2PCallTransport(
         if (identityManager.getPairedPeer() == null) return
 
         val openDeferred = CompletableDeferred<Boolean>()
-        val existing: WebSocket?
+        val existingActive: WebSocket?
+        val existingPending: WebSocket?
         val attemptId: Long
         synchronized(wsLock) {
-            existing = activeWebSocket
-            if (!forceReconnect && existing != null && activeWsUrl == url && (_relayConnected.value || wsConnecting)) {
+            existingActive = activeWebSocket
+            existingPending = pendingWebSocket
+            if (!forceReconnect &&
+                (existingActive != null || existingPending != null) &&
+                activeWsUrl == url &&
+                (_relayConnected.value || wsConnecting)
+            ) {
                 return
             }
 
@@ -414,15 +449,22 @@ class P2PCallTransport(
             attemptId = wsAttemptCounter.incrementAndGet()
             currentWsAttemptId.set(attemptId)
             activeWebSocket = null
+            pendingWebSocket = null
             _relayConnected.value = false
             activeWsUrl = url
             wsConnecting = true
             wsOpenDeferred = openDeferred
         }
 
-        if (existing != null) {
+        if (existingActive != null) {
             try {
-                existing.close(1000, "Reconnecting")
+                existingActive.close(1000, "Reconnecting")
+            } catch (_: Exception) {
+            }
+        }
+        if (existingPending != null && existingPending !== existingActive) {
+            try {
+                existingPending.close(1000, "Reconnecting")
             } catch (_: Exception) {
             }
         }
@@ -447,6 +489,7 @@ class P2PCallTransport(
                         webSocket.close(1000, null)
                         return
                     }
+                    pendingWebSocket = null
                     activeWebSocket = webSocket
                     lastWsActivityMs.set(System.currentTimeMillis())
                     wsConnecting = false
@@ -460,7 +503,7 @@ class P2PCallTransport(
                         Log.w(TAG, "WebSocket relay onOpen: failed to send initial WLRG; closing and scheduling reconnect")
                         synchronized(wsLock) {
                             if (attemptId == currentWsAttemptId.get()) {
-                                activeWebSocket = null
+                                if (activeWebSocket === webSocket) activeWebSocket = null
                                 _relayConnected.value = false
                             }
                         }
@@ -491,7 +534,8 @@ class P2PCallTransport(
             override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
                 synchronized(wsLock) {
                     if (attemptId != currentWsAttemptId.get()) return
-                    activeWebSocket = null
+                    if (pendingWebSocket === webSocket) pendingWebSocket = null
+                    if (activeWebSocket === webSocket) activeWebSocket = null
                     wsConnecting = false
                     _relayConnected.value = false
                 }
@@ -503,7 +547,8 @@ class P2PCallTransport(
             override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
                 synchronized(wsLock) {
                     if (attemptId != currentWsAttemptId.get()) return
-                    activeWebSocket = null
+                    if (pendingWebSocket === webSocket) pendingWebSocket = null
+                    if (activeWebSocket === webSocket) activeWebSocket = null
                     wsConnecting = false
                     _relayConnected.value = false
                 }
@@ -515,7 +560,8 @@ class P2PCallTransport(
             override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
                 synchronized(wsLock) {
                     if (attemptId != currentWsAttemptId.get()) return
-                    activeWebSocket = null
+                    if (pendingWebSocket === webSocket) pendingWebSocket = null
+                    if (activeWebSocket === webSocket) activeWebSocket = null
                     wsConnecting = false
                     _relayConnected.value = false
                 }
@@ -526,9 +572,20 @@ class P2PCallTransport(
         }
 
         val newWs = okHttpClient.newWebSocket(request, listener)
-        synchronized(wsLock) {
-            if (attemptId == currentWsAttemptId.get() && (!openDeferred.isCompleted || _relayConnected.value)) {
-                activeWebSocket = newWs
+        val shouldClose = synchronized(wsLock) {
+            if (attemptId != currentWsAttemptId.get()) {
+                true
+            } else {
+                if (activeWebSocket == null && wsConnecting) {
+                    pendingWebSocket = newWs
+                }
+                false
+            }
+        }
+        if (shouldClose) {
+            try {
+                newWs.close(1000, "Superseded")
+            } catch (_: Exception) {
             }
         }
     }
@@ -628,10 +685,15 @@ class P2PCallTransport(
     private suspend fun sendPacketToPeer(wlPacket: ByteArray) {
         if (_isUsingRelay.value) {
             if (parseWebSocketUrl(relayAddressString) != null) {
+                val isAudio = wlPacket.size >= 3 && wlPacket[2] == PKT_AUDIO
                 val ws = activeWebSocket
-                if (ws == null) {
-                    Log.w(TAG, "sendPacketToPeer: activeWebSocket is null while using relay; scheduling reconnect")
+                if (!_relayConnected.value || ws == null) {
+                    if (isAudio) return
+                    Log.w(TAG, "sendPacketToPeer: WebSocket relay not ready (wsNull=${ws == null}, connected=${_relayConnected.value}); scheduling reconnect")
                     scheduleWebSocketReconnect()
+                    return
+                }
+                if (isAudio && ws.queueSize() > WS_MAX_AUDIO_QUEUE_BYTES) {
                     return
                 }
                 val wrapped = wrapRelayForwardPacket(wlPacket) ?: return
@@ -655,7 +717,8 @@ class P2PCallTransport(
     }
 
     fun onNetworkChanged() {
-        Log.d(TAG, "onNetworkChanged: clearing cached endpoints and rebinding UDP socket (state=${_state.value})")
+        val currentState = _state.value
+        Log.d(TAG, "onNetworkChanged: clearing cached endpoints and rebinding UDP socket (state=$currentState)")
         val prevMapping = activeUpnpMapping
         activeUpnpMapping = null
         if (prevMapping != null) {
@@ -667,18 +730,52 @@ class P2PCallTransport(
         latestLanPeerTimestampMs = 0L
         latestLocalEndpoint = null
         _relayConnected.value = false
-        if (_state.value == CallConnectionState.IDLE || _state.value == CallConnectionState.ENDED) {
+        if (currentState == CallConnectionState.IDLE || currentState == CallConnectionState.ENDED) {
             activePeerAddress = null
         }
         router.rebind()
+        val activeLanSecret = lanPairingSecret
+        if (activeLanSecret != null) {
+            lanListenerJob?.cancel()
+            lanListenerJob = null
+            try {
+                lanSocket?.close()
+            } catch (_: Exception) {
+            }
+            lanSocket = null
+            ensureLanDiscoveryStarted(activeLanSecret)
+        }
+        val inActiveCall = currentState == CallConnectionState.CONNECTED ||
+            currentState == CallConnectionState.RINGING_IN ||
+            currentState == CallConnectionState.RINGING_OUT
         if (relayAddressString != null && identityManager.getPairedPeer() != null) {
             if (parseWebSocketUrl(relayAddressString) != null) {
                 ensureWebSocketConnected(forceReconnect = true)
+                if (inActiveCall) {
+                    if (!_isUsingRelay.value) {
+                        setUsingRelay(true, "mid-call network switch")
+                    }
+                    scope.launch {
+                        val ready = withTimeoutOrNull(WS_CONNECT_WAIT_MS) {
+                            _relayConnected.first { it }
+                        } == true
+                        if (ready) {
+                            sendControl(CTRL_KEEPALIVE)
+                        }
+                    }
+                }
             } else {
                 scope.launch {
                     relaySocketAddr = null
-                    sendRelayRegistration()
-                    ensureRelayRegistrationLoop()
+                    val relayAddr = resolveRelayAddressIfNeeded()
+                    if (relayAddr != null) {
+                        if (inActiveCall) {
+                            setUsingRelay(true, "mid-call network switch (UDP relay)")
+                            activePeerAddress = relayAddr
+                        }
+                        sendRelayRegistration()
+                        ensureRelayRegistrationLoop()
+                    }
                 }
             }
         }
@@ -769,6 +866,13 @@ class P2PCallTransport(
                 }
             }
 
+            if (!isInitiator ||
+                _state.value == CallConnectionState.RINGING_IN ||
+                _state.value == CallConnectionState.CONNECTED
+            ) {
+                return@withContext true
+            }
+
             if (!directReady) {
                 val wsUrl = parseWebSocketUrl(relayAddressString)
                 if (wsUrl != null) {
@@ -777,9 +881,8 @@ class P2PCallTransport(
                     activePeerAddress = WS_RELAY_SENTINEL_ADDR
                     ensureWebSocketConnected()
                     if (!_relayConnected.value) {
-                        val deferred = wsOpenDeferred
-                        if (deferred != null && !deferred.isCompleted) {
-                            withTimeoutOrNull(WS_CONNECT_WAIT_MS) { deferred.await() }
+                        withTimeoutOrNull(WS_CONNECT_WAIT_MS) {
+                            _relayConnected.first { it }
                         }
                     }
                     sendWebSocketRegistration()
@@ -800,6 +903,13 @@ class P2PCallTransport(
                 }
             }
 
+            if (!isInitiator ||
+                _state.value == CallConnectionState.RINGING_IN ||
+                _state.value == CallConnectionState.CONNECTED
+            ) {
+                return@withContext true
+            }
+
             val handshakeOk = performInitiatorHandshake()
             ensureActive()
             if (!handshakeOk) {
@@ -809,6 +919,7 @@ class P2PCallTransport(
             }
 
             _state.value = CallConnectionState.RINGING_OUT
+            lastPeerActivityMs.set(System.currentTimeMillis())
             startKeepaliveLoop()
             sendControl(CTRL_RING)
             Log.d(TAG, "startOutgoingCall: ringing out to $activePeerAddress")
@@ -884,20 +995,35 @@ class P2PCallTransport(
     suspend fun acceptCall() {
         if (_state.value != CallConnectionState.RINGING_IN) return
         _state.value = CallConnectionState.CONNECTED
+        lastPeerActivityMs.set(System.currentTimeMillis())
         sendControl(CTRL_ACCEPT)
+        scope.launch {
+            repeat(2) {
+                delay(200L)
+                if (_state.value == CallConnectionState.CONNECTED) {
+                    sendControl(CTRL_ACCEPT)
+                }
+            }
+        }
         startKeepaliveLoop()
     }
 
     suspend fun rejectCall() {
         if (_state.value == CallConnectionState.RINGING_IN) {
-            sendControl(CTRL_REJECT)
+            repeat(3) { idx ->
+                sendControl(CTRL_REJECT)
+                if (idx < 2) delay(80L)
+            }
         }
         endCallInternal("Call rejected")
     }
 
     suspend fun hangup() {
         if (_state.value != CallConnectionState.ENDED && _state.value != CallConnectionState.IDLE) {
-            sendControl(CTRL_HANGUP)
+            repeat(3) { idx ->
+                sendControl(CTRL_HANGUP)
+                if (idx < 2) delay(80L)
+            }
         }
         endCallInternal("Call ended")
     }
@@ -924,6 +1050,20 @@ class P2PCallTransport(
     fun parseManualInviteToken(token: String, pairingSecret: ByteArray): PeerEndpointRecord? =
         Companion.parseManualInviteToken(token, pairingSecret)
 
+    fun ensureReceiverReady(peer: PairedPeer) {
+        if (currentPeer == null || localEphPriv == null || localEphPub == null || pairingSecret == null) {
+            val secret = identityManager.derivePairingSecret(peer)
+            val (ephPriv, ephPub) = CallCrypto.generateEphemeralKeyPair()
+            currentPeer = peer
+            pairingSecret = secret
+            roomToken = CallCrypto.hkdfSha256(secret, RELAY_ROOM_SALT, ByteArray(0), RELAY_ROOM_TOKEN_SIZE)
+            punchTag = CallCrypto.hkdfSha256(secret, PUNCH_TAG_SALT, ByteArray(0), PUNCH_TAG_SIZE)
+            localEphPriv = ephPriv
+            localEphPub = ephPub
+            Log.d(TAG, "ensureReceiverReady: initialized receiver session state for peer=${peer.label}")
+        }
+    }
+
     private fun prepareSession(peer: PairedPeer, initiator: Boolean) {
         keepaliveJob?.cancel()
         idlePinholeJob?.cancel()
@@ -945,6 +1085,7 @@ class P2PCallTransport(
         txControlSeq.set(1L)
         txAudioSeq.set(1L)
         lastPunchEchoMs.set(0L)
+        lastPeerActivityMs.set(0L)
         rxControlWindow.reset()
         rxAudioWindow.reset()
     }
@@ -1367,10 +1508,19 @@ class P2PCallTransport(
         Log.d(TAG, "handlePunch: valid punch from $sender (state=$currentState)")
     }
 
+    private fun compareUnsigned(a: ByteArray, b: ByteArray): Int {
+        val minLen = minOf(a.size, b.size)
+        for (i in 0 until minLen) {
+            val cmp = (a[i].toInt() and 0xFF) - (b[i].toInt() and 0xFF)
+            if (cmp != 0) return cmp
+        }
+        return a.size - b.size
+    }
+
     private fun handleHello(data: ByteArray, sender: InetSocketAddress, fromRelay: Boolean) {
         val currentState = _state.value
         if (currentState == CallConnectionState.CONNECTED ||
-            currentState == CallConnectionState.RINGING_OUT
+            currentState == CallConnectionState.ENDED
         ) {
             Log.d(TAG, "handleHello: ignoring HELLO while in state=$currentState")
             return
@@ -1380,17 +1530,56 @@ class P2PCallTransport(
         val priv = localEphPriv ?: return
         val myEphPub = localEphPub ?: return
 
+        val pendingHelloAck = helloAckDeferred
+        if (isInitiator && (
+                currentState == CallConnectionState.DISCOVERING ||
+                    currentState == CallConnectionState.PUNCHING ||
+                    currentState == CallConnectionState.RINGING_OUT ||
+                    (pendingHelloAck != null && !pendingHelloAck.isCompleted)
+                )
+        ) {
+            val myEdPub = identityManager.getMyEd25519PublicKey()
+            if (compareUnsigned(myEdPub, peer.ed25519Pub) > 0) {
+                Log.d(TAG, "handleHello: glare tie-break winner (local > peer), ignoring incoming HELLO")
+                return
+            }
+            Log.d(TAG, "handleHello: glare tie-break yield (local < peer), switching to responder")
+            punchAckDeferred?.cancel()
+            punchAckDeferred = null
+            pendingHelloAck?.cancel()
+            helloAckDeferred = null
+            isInitiator = false
+            if (currentState == CallConnectionState.RINGING_OUT) {
+                _state.value = CallConnectionState.PUNCHING
+            }
+        }
+
         val peerEphPub = parseSignedKeyPacket(data, secret, peer.ed25519Pub, AAD_HELLO) ?: run {
             Log.w(TAG, "handleHello: invalid signed key packet from $sender")
             return
         }
-        setUsingRelay(fromRelay, "handleHello")
-        activePeerAddress = sender
-        punchAckDeferred?.complete(sender)
 
         val shared = CallCrypto.computeSharedSecret(priv, peerEphPub)
         val newKeys = CallCrypto.deriveSessionKeys(shared, secret, isInitiator = false)
         val prevKeys = sessionKeys
+        if (_state.value == CallConnectionState.RINGING_IN && prevKeys != null) {
+            if (!newKeys.sessionId.contentEquals(prevKeys.sessionId)) {
+                Log.w(TAG, "handleHello: ignoring HELLO with different sessionId while RINGING_IN")
+                return
+            }
+            setUsingRelay(fromRelay, "handleHello-resend")
+            activePeerAddress = sender
+            val ackPacket = buildSignedKeyPacket(PKT_HELLO_ACK, myEphPub, secret, AAD_HELLO_ACK)
+            scope.launch {
+                sendPacketToPeer(ackPacket)
+            }
+            return
+        }
+
+        setUsingRelay(fromRelay, "handleHello")
+        activePeerAddress = sender
+        punchAckDeferred?.complete(sender)
+
         if (prevKeys == null || !prevKeys.sessionId.contentEquals(newKeys.sessionId)) {
             rxControlWindow.reset()
             rxAudioWindow.reset()
@@ -1407,6 +1596,11 @@ class P2PCallTransport(
     }
 
     private fun handleHelloAck(data: ByteArray, sender: InetSocketAddress, fromRelay: Boolean) {
+        val deferred = helloAckDeferred
+        if (!isInitiator || deferred == null || deferred.isCompleted) {
+            Log.d(TAG, "handleHelloAck: ignoring unexpected HELLO_ACK (isInitiator=$isInitiator, pending=${deferred != null && !deferred.isCompleted})")
+            return
+        }
         val peer = currentPeer ?: return
         val secret = pairingSecret ?: return
         val priv = localEphPriv ?: return
@@ -1423,7 +1617,7 @@ class P2PCallTransport(
 
         val shared = CallCrypto.computeSharedSecret(priv, peerEphPub)
         sessionKeys = CallCrypto.deriveSessionKeys(shared, secret, isInitiator = true)
-        helloAckDeferred?.complete(Unit)
+        deferred.complete(Unit)
         Log.d(TAG, "handleHelloAck: session keys derived as initiator from $sender (fromRelay=$fromRelay)")
     }
 
@@ -1462,6 +1656,10 @@ class P2PCallTransport(
 
         if (!rxControlWindow.accept(seq)) return
         if (plaintext.isEmpty()) return
+        lastPeerActivityMs.set(System.currentTimeMillis())
+        if (fromRelay && !_isUsingRelay.value) {
+            setUsingRelay(true, "received packet via relay")
+        }
         if (!fromRelay && sender != WS_RELAY_SENTINEL_ADDR) {
             activePeerAddress = sender
         }
@@ -1472,6 +1670,7 @@ class P2PCallTransport(
                     _state.value != CallConnectionState.CONNECTED
                 ) {
                     _state.value = CallConnectionState.RINGING_IN
+                    lastPeerActivityMs.set(System.currentTimeMillis())
                     startKeepaliveLoop()
                     onIncomingRing?.invoke()
                 }
@@ -1479,6 +1678,7 @@ class P2PCallTransport(
             CTRL_ACCEPT -> {
                 if (_state.value == CallConnectionState.RINGING_OUT) {
                     _state.value = CallConnectionState.CONNECTED
+                    lastPeerActivityMs.set(System.currentTimeMillis())
                     onCallAccepted?.invoke()
                 }
             }
@@ -1511,8 +1711,16 @@ class P2PCallTransport(
         val opusFrame = CallCrypto.aeadDecrypt(keys.rxKey, nonce, ciphertext, aad = header) ?: return
 
         if (!rxAudioWindow.accept(seq)) return
+        lastPeerActivityMs.set(System.currentTimeMillis())
+        if (fromRelay && !_isUsingRelay.value) {
+            setUsingRelay(true, "received packet via relay")
+        }
         if (!fromRelay && sender != WS_RELAY_SENTINEL_ADDR) {
             activePeerAddress = sender
+        }
+        if (_state.value == CallConnectionState.RINGING_OUT) {
+            _state.value = CallConnectionState.CONNECTED
+            onCallAccepted?.invoke()
         }
         onAudioFrameReceived?.invoke(seq, opusFrame)
     }
@@ -1535,13 +1743,39 @@ class P2PCallTransport(
     private fun startKeepaliveLoop() {
         keepaliveJob?.cancel()
         keepaliveJob = scope.launch {
+            var elapsedSinceKeepaliveMs = 0L
             while (isActive) {
-                delay(KEEPALIVE_INTERVAL_MS)
+                delay(RING_RETRY_INTERVAL_MS)
                 val current = _state.value
                 if (current == CallConnectionState.ENDED || current == CallConnectionState.IDLE) {
                     break
                 }
-                sendControl(CTRL_KEEPALIVE)
+                val now = System.currentTimeMillis()
+                val lastActivity = lastPeerActivityMs.get()
+                if (current == CallConnectionState.CONNECTED &&
+                    lastActivity > 0L &&
+                    now - lastActivity > PEER_INACTIVITY_TIMEOUT_MS
+                ) {
+                    Log.w(TAG, "startKeepaliveLoop: peer inactive for ${now - lastActivity}ms in CONNECTED; ending call")
+                    endCallInternal("Connection lost")
+                    break
+                }
+                if ((current == CallConnectionState.RINGING_OUT || current == CallConnectionState.RINGING_IN) &&
+                    lastActivity > 0L &&
+                    now - lastActivity > RING_INACTIVITY_TIMEOUT_MS
+                ) {
+                    Log.w(TAG, "startKeepaliveLoop: peer inactive for ${now - lastActivity}ms in $current; ending call")
+                    endCallInternal("No answer")
+                    break
+                }
+                if (current == CallConnectionState.RINGING_OUT) {
+                    sendControl(CTRL_RING)
+                }
+                elapsedSinceKeepaliveMs += RING_RETRY_INTERVAL_MS
+                if (elapsedSinceKeepaliveMs >= KEEPALIVE_INTERVAL_MS) {
+                    elapsedSinceKeepaliveMs = 0L
+                    sendControl(CTRL_KEEPALIVE)
+                }
             }
         }
     }
@@ -1635,14 +1869,14 @@ class P2PCallTransport(
         fun accept(seq: Long): Boolean = synchronized(lock) {
             if (seq <= 0L) return false
             if (seq > maxSeq) {
-                val shift = (seq - maxSeq).toInt()
-                bitmap = if (shift >= 64) 1L else (bitmap shl shift) or 1L
+                val diff = seq - maxSeq
+                bitmap = if (diff >= 64L) 1L else (bitmap shl diff.toInt()) or 1L
                 maxSeq = seq
                 return true
             }
-            val diff = (maxSeq - seq).toInt()
-            if (diff >= 64) return false
-            val mask = 1L shl diff
+            val diff = maxSeq - seq
+            if (diff >= 64L) return false
+            val mask = 1L shl diff.toInt()
             if ((bitmap and mask) != 0L) return false
             bitmap = bitmap or mask
             return true
@@ -1680,6 +1914,9 @@ class P2PCallTransport(
         private const val PUNCH_TIMEOUT_MS = 10_000L
         private const val HANDSHAKE_TIMEOUT_MS = 8_000L
         private const val KEEPALIVE_INTERVAL_MS = 5_000L
+        private const val RING_RETRY_INTERVAL_MS = 1_000L
+        private const val PEER_INACTIVITY_TIMEOUT_MS = 20_000L
+        private const val RING_INACTIVITY_TIMEOUT_MS = 45_000L
 
         private val PUNCH_TAG_SALT = "wl-punch-v1".toByteArray(Charsets.UTF_8)
         private val RELAY_ROOM_SALT = "wl-relay-room-v1".toByteArray(Charsets.UTF_8)
@@ -1690,12 +1927,13 @@ class P2PCallTransport(
         private const val RELAY_REG_INTERVAL_MS = 15_000L
         private const val RELAY_ROOM_TOKEN_SIZE = 16
         private const val RELAY_SLOT_SIZE = 4
-        private const val WS_PING_INTERVAL_SEC = 45L
+        private const val WS_PING_INTERVAL_SEC = 20L
         private const val WS_RECONNECT_FAST_DELAY_MS = 500L
         private const val WS_RECONNECT_DELAY_MS = 5_000L
         private const val WS_RECONNECT_MAX_DELAY_MS = 60_000L
-        private const val WS_ACTIVITY_STALE_MS = 90_000L
-        private const val WS_CONNECT_WAIT_MS = 5_000L
+        private const val WS_PROBE_TIMEOUT_MS = 5_000L
+        private const val WS_CONNECT_WAIT_MS = 15_000L
+        private const val WS_MAX_AUDIO_QUEUE_BYTES = 3072L
         private val WS_RELAY_SENTINEL_ADDR = InetSocketAddress("127.0.0.1", 0)
         private val AAD_HELLO = "WL_HELLO".toByteArray(Charsets.UTF_8)
         private val AAD_HELLO_ACK = "WL_HELLO_ACK".toByteArray(Charsets.UTF_8)

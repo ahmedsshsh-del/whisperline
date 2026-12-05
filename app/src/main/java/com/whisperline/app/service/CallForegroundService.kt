@@ -235,6 +235,12 @@ class CallForegroundService : Service() {
 
     override fun onTimeout(startId: Int, fgsType: Int) {
         Log.w(TAG, "onTimeout(startId=$startId, fgsType=$fgsType): stopping service cleanly")
+        stopActiveCallAudio()
+        ringtonePlayer.stopAll()
+        try {
+            stopForeground(STOP_FOREGROUND_REMOVE)
+        } catch (_: Exception) {
+        }
         releaseScreenWakeLock()
         releaseWakeLock()
         releaseWifiLock()
@@ -258,7 +264,7 @@ class CallForegroundService : Service() {
         resetEndedJob?.cancel()
         audioSendChannel?.close()
         audioSendJob?.cancel()
-        ringtonePlayer.stopAll()
+        ringtonePlayer.destroy()
         voiceEngine.stop()
         transport.close()
         releaseScreenWakeLock()
@@ -349,6 +355,7 @@ class CallForegroundService : Service() {
 
         serviceScope.launch {
             transport.isUsingRelay.collect { usingRelay ->
+                voiceEngine.setRelayMode(usingRelay)
                 updateUiState { it.copy(isUsingRelay = usingRelay) }
             }
         }
@@ -359,6 +366,7 @@ class CallForegroundService : Service() {
         val qr = identityManager.getMyQrPayload()
         val safety = peer?.let { identityManager.getSafetyNumber(it) }
         val savedRelay = identityManager.getRelayAddress().orEmpty()
+        peer?.let { transport.ensureReceiverReady(it) }
         transport.setRelayAddress(savedRelay.ifBlank { null })
         updateUiState {
             it.copy(
@@ -491,6 +499,7 @@ class CallForegroundService : Service() {
             return
         }
         Log.d(TAG, "startCall: initiating call to ${peer.label}")
+        acquireWakeLock()
         outgoingCallJob?.cancel()
         resetEndedJob?.cancel()
         presenceRefreshJob?.cancel()
@@ -529,6 +538,7 @@ class CallForegroundService : Service() {
             return
         }
         Log.d(TAG, "startCallWithManualToken: calling ${peer.label} at ${endpoint.publicIp}:${endpoint.publicPort}")
+        acquireWakeLock()
         outgoingCallJob?.cancel()
         resetEndedJob?.cancel()
         presenceRefreshJob?.cancel()
@@ -671,13 +681,9 @@ class CallForegroundService : Service() {
             val isActiveCall = state == CallConnectionState.CONNECTED ||
                 state == CallConnectionState.RINGING_IN ||
                 state == CallConnectionState.RINGING_OUT
-            if (isActiveCall && transport.isUsingRelay.value) {
-                Log.d(TAG, "scheduleNetworkChangeRefresh: skipping onNetworkChanged during active relay call (state=$state)")
-                return@launch
-            }
-            Log.d(TAG, "scheduleNetworkChangeRefresh: network settled, rebinding transport and refreshing presence")
+            Log.d(TAG, "scheduleNetworkChangeRefresh: network settled (state=$state), notifying transport")
             transport.onNetworkChanged()
-            if (_uiState.value.pairedPeer != null) {
+            if (!isActiveCall && _uiState.value.pairedPeer != null) {
                 refreshPresence(forceFull = true)
             }
         }
@@ -703,6 +709,11 @@ class CallForegroundService : Service() {
     private fun startActiveCallAudio() {
         if (!activeAudioStarted.compareAndSet(false, true)) return
         acquireWakeLock()
+        if (_uiState.value.callState != CallConnectionState.CONNECTED &&
+            transport.state.value == CallConnectionState.CONNECTED
+        ) {
+            updateUiState { it.copy(callState = CallConnectionState.CONNECTED) }
+        }
         startForegroundCompat(buildReadyNotification(), includeMic = hasRecordAudioPermission())
 
         rxPacketCounter.set(0L)
@@ -715,7 +726,14 @@ class CallForegroundService : Service() {
             var pendingPackets = 0L
             var lastUiUpdateMs = 0L
             for (frame in channel) {
-                transport.sendAudioFrame(frame)
+                try {
+                    transport.sendAudioFrame(frame)
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (e: Exception) {
+                    Log.w(TAG, "audioSendJob: transient send error: ${e.message}")
+                    continue
+                }
                 pendingPackets++
                 val now = System.currentTimeMillis()
                 if (pendingPackets >= 10L || now - lastUiUpdateMs >= 200L) {
@@ -733,14 +751,21 @@ class CallForegroundService : Service() {
 
         voiceEngine.setMuted(_uiState.value.isMuted)
         voiceEngine.setSpeakerphone(_uiState.value.isSpeakerOn)
-        voiceEngine.start { opusFrame ->
+        voiceEngine.start(isRelay = transport.isUsingRelay.value) { opusFrame ->
             channel.trySend(opusFrame)
         }
 
+        callTimerJob?.cancel()
         callTimerJob = serviceScope.launch {
-            while (isActive && _uiState.value.callState == CallConnectionState.CONNECTED) {
+            var elapsedSec = 0L
+            while (isActive && transport.state.value == CallConnectionState.CONNECTED) {
                 delay(1000L)
+                if (transport.state.value != CallConnectionState.CONNECTED) break
+                elapsedSec++
                 updateUiState { it.copy(callDurationSec = it.callDurationSec + 1L) }
+                if (elapsedSec % 1800L == 0L) {
+                    renewWakeLock()
+                }
             }
         }
     }
@@ -763,11 +788,13 @@ class CallForegroundService : Service() {
         releaseScreenWakeLock()
         stopActiveCallAudio()
         releaseWakeLock()
+        voiceEngine.setSpeakerphone(false)
         isBackgroundListening = false
         updateUiState {
             it.copy(
                 callState = CallConnectionState.ENDED,
                 isMuted = false,
+                isSpeakerOn = false,
                 errorMessage = if (reason == "Call ended" || reason == "Call rejected") null else reason
             )
         }
@@ -800,6 +827,13 @@ class CallForegroundService : Service() {
             if (wakeLock?.isHeld == false) {
                 wakeLock?.acquire(60 * 60 * 1000L)
             }
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun renewWakeLock() {
+        try {
+            wakeLock?.acquire(60 * 60 * 1000L)
         } catch (_: Exception) {
         }
     }
@@ -852,16 +886,37 @@ class CallForegroundService : Service() {
     private fun startForegroundCompat(notification: Notification, includeMic: Boolean) {
         when {
             Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE -> {
-                val type = if (includeMic) {
-                    ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+                if (includeMic) {
+                    try {
+                        startForeground(
+                            NOTIFICATION_ID_READY,
+                            notification,
+                            ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+                        )
+                    } catch (se: SecurityException) {
+                        Log.w(TAG, "startForegroundCompat: MICROPHONE FGS denied (${se.message}), falling back to SPECIAL_USE")
+                        startForeground(
+                            NOTIFICATION_ID_READY,
+                            notification,
+                            ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
+                        )
+                    }
                 } else {
-                    ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
+                    startForeground(
+                        NOTIFICATION_ID_READY,
+                        notification,
+                        ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
+                    )
                 }
-                startForeground(NOTIFICATION_ID_READY, notification, type)
             }
             Build.VERSION.SDK_INT >= Build.VERSION_CODES.R -> {
                 if (includeMic) {
-                    startForeground(NOTIFICATION_ID_READY, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE)
+                    try {
+                        startForeground(NOTIFICATION_ID_READY, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE)
+                    } catch (se: SecurityException) {
+                        Log.w(TAG, "startForegroundCompat: MICROPHONE FGS denied (${se.message}), falling back")
+                        startForeground(NOTIFICATION_ID_READY, notification)
+                    }
                 } else {
                     startForeground(NOTIFICATION_ID_READY, notification)
                 }
@@ -930,10 +985,17 @@ class CallForegroundService : Service() {
             fullScreenIntent,
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
-        val acceptIntent = PendingIntent.getService(
+        val acceptActivityIntent = Intent(this, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_NEW_TASK or
+                Intent.FLAG_ACTIVITY_SINGLE_TOP or
+                Intent.FLAG_ACTIVITY_CLEAR_TOP
+            putExtra("incoming_call", true)
+            putExtra("accept_call", true)
+        }
+        val acceptIntent = PendingIntent.getActivity(
             this,
             2,
-            Intent(this, CallForegroundService::class.java).setAction(ACTION_ACCEPT_CALL),
+            acceptActivityIntent,
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
         val rejectIntent = PendingIntent.getService(

@@ -4,10 +4,12 @@ import android.content.Context
 import android.content.SharedPreferences
 import android.os.Build
 import android.util.Base64
+import android.util.Log
 import androidx.security.crypto.EncryptedSharedPreferences
 import androidx.security.crypto.MasterKey
 import org.bouncycastle.crypto.params.Ed25519PrivateKeyParameters
 import org.bouncycastle.crypto.params.X25519PrivateKeyParameters
+import java.io.File
 import java.math.BigInteger
 import java.security.SecureRandom
 
@@ -23,19 +25,50 @@ class IdentityManager(context: Context) {
 
     init {
         val appContext = context.applicationContext
+        prefs = try {
+            createEncryptedPrefs(appContext)
+        } catch (e: Exception) {
+            Log.w(TAG, "EncryptedSharedPreferences corrupted; deleting and recreating", e)
+            deleteCorruptedPrefs(appContext)
+            createEncryptedPrefs(appContext)
+        }
+
+        ensureIdentityKeysInitialized()
+    }
+
+    private fun createEncryptedPrefs(appContext: Context): SharedPreferences {
         val masterKey = MasterKey.Builder(appContext)
             .setKeyScheme(MasterKey.KeyScheme.AES256_GCM)
             .build()
 
-        prefs = EncryptedSharedPreferences.create(
+        return EncryptedSharedPreferences.create(
             appContext,
             PREFS_FILE_NAME,
             masterKey,
             EncryptedSharedPreferences.PrefKeyEncryptionScheme.AES256_SIV,
             EncryptedSharedPreferences.PrefValueEncryptionScheme.AES256_GCM
         )
+    }
 
-        ensureIdentityKeysInitialized()
+    private fun deleteCorruptedPrefs(appContext: Context) {
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                appContext.deleteSharedPreferences(PREFS_FILE_NAME)
+            } else {
+                appContext.getSharedPreferences(PREFS_FILE_NAME, Context.MODE_PRIVATE)
+                    .edit()
+                    .clear()
+                    .commit()
+            }
+        } catch (_: Exception) {
+        }
+        try {
+            val prefsFile = File(appContext.applicationInfo.dataDir, "shared_prefs/$PREFS_FILE_NAME.xml")
+            if (prefsFile.exists()) {
+                prefsFile.delete()
+            }
+        } catch (_: Exception) {
+        }
     }
 
     /**
@@ -253,6 +286,7 @@ class IdentityManager(context: Context) {
     }
 
     companion object {
+        private const val TAG = "IdentityManager"
         private const val PREFS_FILE_NAME = "whisperline_identity"
         private const val KEY_SIZE = 32
 

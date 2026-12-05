@@ -61,7 +61,8 @@ object StunClient {
 
         for ((host, port) in STUN_SERVERS) {
             val serverAddr = try {
-                val resolved = InetAddress.getByName(host)
+                val resolved = InetAddress.getAllByName(host).firstOrNull { it is Inet4Address }
+                    ?: continue
                 InetSocketAddress(resolved, port)
             } catch (_: Exception) {
                 continue

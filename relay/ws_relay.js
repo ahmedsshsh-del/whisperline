@@ -14,15 +14,29 @@ const REPLY_OK = Buffer.from("WLOK", "ascii");
 const rooms = new Map();
 
 function upsertSlot(roomHex, slotHex, ws) {
+  if ((ws._wlRoom && ws._wlRoom !== roomHex) || (ws._wlSlot && ws._wlSlot !== slotHex)) {
+    cleanupSocket(ws);
+  }
   let room = rooms.get(roomHex);
   if (!room) {
     room = new Map();
     rooms.set(roomHex, room);
   }
+  const oldWs = room.get(slotHex);
+  if (oldWs && oldWs !== ws) {
+    oldWs._wlRoom = null;
+    oldWs._wlSlot = null;
+    oldWs.terminate();
+  }
   if (room.has(slotHex)) {
     room.delete(slotHex);
   } else if (room.size >= 2) {
     const oldestSlot = room.keys().next().value;
+    const evictedWs = room.get(oldestSlot);
+    if (evictedWs) {
+      evictedWs._wlRoom = null;
+      evictedWs._wlSlot = null;
+    }
     room.delete(oldestSlot);
   }
   room.set(slotHex, ws);
@@ -59,7 +73,7 @@ server.on("connection", (socket) => {
   socket.setNoDelay(true);
 });
 
-const wss = new WebSocketServer({ server, perMessageDeflate: false });
+const wss = new WebSocketServer({ server, perMessageDeflate: false, maxPayload: 65536 });
 
 wss.on("connection", (ws, req) => {
   req?.socket?.setNoDelay?.(true);
@@ -69,6 +83,7 @@ wss.on("connection", (ws, req) => {
   });
 
   ws.on("message", (raw, isBinary) => {
+    ws.isAlive = true;
     if (!isBinary) return;
     const data = Buffer.isBuffer(raw) ? raw : Buffer.from(raw);
     if (data.length < HEADER_SIZE) return;
@@ -91,9 +106,24 @@ wss.on("connection", (ws, req) => {
       const room = rooms.get(roomHex);
       if (!room) return;
       const payload = data.subarray(HEADER_SIZE);
+      const isAudioFrame = payload.length >= 3 &&
+        payload[0] === 0x57 &&
+        payload[1] === 0x4c &&
+        payload[2] === 0x10;
       for (const [peerSlot, peerWs] of room.entries()) {
         if (peerSlot !== slotHex && peerWs.readyState === WebSocket.OPEN) {
-          peerWs.send(payload, { binary: true });
+          if (peerWs.bufferedAmount > 262144) {
+            cleanupSocket(peerWs);
+            peerWs.terminate();
+          } else if (isAudioFrame && peerWs.bufferedAmount > 4096) {
+            // Drop audio frame to prevent multi-second lag buildup on slow mobile data.
+          } else if (peerWs.bufferedAmount > 65536) {
+            // Drop frame under backpressure.
+          } else {
+            peerWs.send(payload, { binary: true }, (err) => {
+              if (err) cleanupSocket(peerWs);
+            });
+          }
         }
       }
     }

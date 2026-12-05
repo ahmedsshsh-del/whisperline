@@ -12,7 +12,6 @@ import android.media.AudioRecord
 import android.media.AudioTrack
 import android.media.MediaRecorder
 import android.media.audiofx.AcousticEchoCanceler
-import android.media.audiofx.AutomaticGainControl
 import android.media.audiofx.NoiseSuppressor
 import android.os.Build
 import android.os.Process
@@ -39,9 +38,12 @@ class VoiceEngine(
     private val running = AtomicBoolean(false)
     private val muted = AtomicBoolean(false)
     private val speakerOn = AtomicBoolean(false)
+    private val audioFocusPaused = AtomicBoolean(false)
+    private val audioModeConfigured = AtomicBoolean(false)
 
     private var encoder: OpusEncoder? = null
     private var decoder: OpusDecoder? = null
+    private val encoderLock = Any()
     private val decoderLock = Any()
     private val recordLock = Any()
     private val trackLock = Any()
@@ -50,7 +52,6 @@ class VoiceEngine(
     private var audioTrack: AudioTrack? = null
     private var aec: AcousticEchoCanceler? = null
     private var ns: NoiseSuppressor? = null
-    private var agc: AutomaticGainControl? = null
     private var captureThread: Thread? = null
     private var playbackThread: Thread? = null
 
@@ -58,13 +59,13 @@ class VoiceEngine(
     private val jitterBuffer = TreeMap<Long, ByteArray>()
     private var playoutStarted = false
     private var nextPlaySeq = -1L
-    private var targetBufferFrames = 3
+    private var targetBufferFrames = MIN_JITTER_FRAMES
 
     private var previousAudioMode: Int = AudioManager.MODE_NORMAL
     private var audioFocusRequest: AudioFocusRequest? = null
 
     @Synchronized
-    fun start(onEncodedFrame: (ByteArray) -> Unit) {
+    fun start(isRelay: Boolean = false, onEncodedFrame: (ByteArray) -> Unit) {
         if (running.get()) return
 
         if (ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO)
@@ -77,8 +78,10 @@ class VoiceEngine(
 
         try {
             Log.d(TAG, "start: initializing VoiceEngine (sampleRate=$SAMPLE_RATE, bitrate=$BITRATE_BPS)")
+            audioFocusPaused.set(false)
             previousAudioMode = audioManager.mode
             audioManager.mode = AudioManager.MODE_IN_COMMUNICATION
+            audioModeConfigured.set(true)
             val focusReq = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_EXCLUSIVE)
                 .setAudioAttributes(
                     AudioAttributes.Builder()
@@ -88,6 +91,21 @@ class VoiceEngine(
                 )
                 .setOnAudioFocusChangeListener { change ->
                     Log.d(TAG, "Audio focus changed: $change")
+                    when (change) {
+                        AudioManager.AUDIOFOCUS_LOSS_TRANSIENT,
+                        AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK,
+                        AudioManager.AUDIOFOCUS_LOSS -> {
+                            audioFocusPaused.set(true)
+                            synchronized(jitterLock) {
+                                jitterBuffer.clear()
+                                playoutStarted = false
+                                nextPlaySeq = -1L
+                            }
+                        }
+                        AudioManager.AUDIOFOCUS_GAIN -> {
+                            audioFocusPaused.set(false)
+                        }
+                    }
                 }
                 .build()
             val focusResult = audioManager.requestAudioFocus(focusReq)
@@ -103,9 +121,9 @@ class VoiceEngine(
                 bitrate = BITRATE_BPS
                 useVBR = true
                 useConstrainedVBR = true
-                useDTX = false
-                useInbandFEC = true
-                packetLossPercent = PACKET_LOSS_PERCENT
+                useDTX = true
+                useInbandFEC = !isRelay
+                packetLossPercent = if (isRelay) 0 else PACKET_LOSS_PERCENT
                 complexity = COMPLEXITY
                 signalType = OpusSignal.OPUS_SIGNAL_VOICE
             }
@@ -133,7 +151,9 @@ class VoiceEngine(
                 return
             }
 
-            encoder = opusEncoder
+            synchronized(encoderLock) {
+                encoder = opusEncoder
+            }
             synchronized(decoderLock) {
                 decoder = opusDecoder
             }
@@ -147,20 +167,33 @@ class VoiceEngine(
             running.set(true)
             record.startRecording()
             track.play()
-            Log.d(TAG, "start: VoiceEngine started (useDTX=false)")
+            Log.d(TAG, "start: VoiceEngine started (frameMs=$FRAME_DURATION_MS, bitrate=$BITRATE_BPS, useDTX=true, isRelay=$isRelay, fec=${!isRelay})")
 
             playbackThread = Thread({
                 Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO)
-                val pcmOut = ShortArray(FRAME_SAMPLES)
+                val pcmOut = ShortArray(DECODER_MAX_SAMPLES)
                 var consecutiveLost = 0
                 var goodFramesSinceLoss = 0
                 var wasPlayoutStarted = false
-                var nextFrameNs = System.nanoTime()
+                var nextDueNs = 0L
 
                 while (running.get() && !Thread.currentThread().isInterrupted) {
+                    if (audioFocusPaused.get()) {
+                        wasPlayoutStarted = false
+                        consecutiveLost = 0
+                        goodFramesSinceLoss = 0
+                        try {
+                            Thread.sleep(20L)
+                        } catch (_: InterruptedException) {
+                            break
+                        }
+                        continue
+                    }
+
                     var started: Boolean
                     var packet: ByteArray? = null
                     var nextPacket: ByteArray? = null
+                    var bufferEmpty = false
 
                     synchronized(jitterLock) {
                         started = playoutStarted
@@ -171,7 +204,7 @@ class VoiceEngine(
                             if (jitterBuffer.isNotEmpty() && nextPlaySeq < jitterBuffer.firstKey() - MAX_STORED_FRAMES) {
                                 nextPlaySeq = jitterBuffer.firstKey()
                             }
-                            while (jitterBuffer.size > targetBufferFrames + 4) {
+                            if (jitterBuffer.size > targetBufferFrames + 4) {
                                 jitterBuffer.pollFirstEntry()
                                 if (jitterBuffer.isNotEmpty()) {
                                     nextPlaySeq = jitterBuffer.firstKey()
@@ -180,12 +213,16 @@ class VoiceEngine(
                             packet = jitterBuffer.remove(nextPlaySeq)
                             if (packet == null) {
                                 nextPacket = jitterBuffer[nextPlaySeq + 1L]
+                                bufferEmpty = jitterBuffer.isEmpty()
                             }
-                            nextPlaySeq++
-                            if (packet == null && jitterBuffer.isEmpty() && consecutiveLost >= 8) {
+                            if (packet == null && bufferEmpty && consecutiveLost >= 4) {
                                 playoutStarted = false
+                                nextPlaySeq = -1L
                                 consecutiveLost = 0
                                 goodFramesSinceLoss = 0
+                                started = false
+                            } else {
+                                nextPlaySeq++
                             }
                         }
                     }
@@ -204,9 +241,9 @@ class VoiceEngine(
 
                     if (!wasPlayoutStarted) {
                         wasPlayoutStarted = true
+                        nextDueNs = System.nanoTime()
                         consecutiveLost = 0
                         goodFramesSinceLoss = 0
-                        nextFrameNs = System.nanoTime()
                     }
 
                     val decodedSamples = synchronized(decoderLock) {
@@ -214,10 +251,10 @@ class VoiceEngine(
                         try {
                             when {
                                 packet != null -> {
-                                    val samples = dec.decode(packet, 0, packet!!.size, pcmOut, 0, FRAME_SAMPLES, false)
+                                    val samples = dec.decode(packet, 0, packet!!.size, pcmOut, 0, pcmOut.size, false)
                                     consecutiveLost = 0
                                     goodFramesSinceLoss++
-                                    if (goodFramesSinceLoss >= 150) {
+                                    if (goodFramesSinceLoss >= 75) {
                                         goodFramesSinceLoss = 0
                                         synchronized(jitterLock) {
                                             if (targetBufferFrames > MIN_JITTER_FRAMES) {
@@ -242,15 +279,18 @@ class VoiceEngine(
                                     val samples = dec.decode(null, 0, 0, pcmOut, 0, FRAME_SAMPLES, false)
                                     consecutiveLost++
                                     goodFramesSinceLoss = 0
-                                    synchronized(jitterLock) {
-                                        if (targetBufferFrames < MAX_JITTER_FRAMES) {
-                                            targetBufferFrames++
+                                    if (!(bufferEmpty && consecutiveLost >= 2)) {
+                                        synchronized(jitterLock) {
+                                            if (targetBufferFrames < MAX_JITTER_FRAMES) {
+                                                targetBufferFrames++
+                                            }
                                         }
                                     }
                                     samples
                                 }
                                 else -> {
-                                    pcmOut.fill(0)
+                                    consecutiveLost++
+                                    pcmOut.fill(0, 0, FRAME_SAMPLES)
                                     FRAME_SAMPLES
                                 }
                             }
@@ -260,31 +300,51 @@ class VoiceEngine(
                         }
                     }
 
-                    if (decodedSamples > 0) {
-                        val track = synchronized(trackLock) {
+                    val track = if (decodedSamples > 0) {
+                        synchronized(trackLock) {
                             if (!running.get()) null else audioTrack
                         }
-                        if (track != null) {
-                            val written = try {
-                                track.write(pcmOut, 0, decodedSamples, AudioTrack.WRITE_BLOCKING)
-                            } catch (e: IllegalStateException) {
-                                Log.w(TAG, "AudioTrack.write IllegalStateException: ${e.message}")
-                                0
-                            } catch (e: Exception) {
-                                Log.w(TAG, "AudioTrack.write threw exception: ${e.message}")
-                                AudioTrack.ERROR_DEAD_OBJECT
-                            }
-                            if (written < 0 && running.get()) {
-                                Log.w(TAG, "AudioTrack.write returned $written; recreating AudioTrack")
-                                recreateAudioTrack()
-                            }
-                        }
+                    } else {
+                        null
                     }
 
-                    nextFrameNs += 20_000_000L
-                    val remainingNs = nextFrameNs - System.nanoTime()
-                    if (remainingNs > 0L) {
-                        LockSupport.parkNanos(remainingNs)
+                    if (decodedSamples > 0 && track != null) {
+                        val nowNs = System.nanoTime()
+                        if (nowNs < nextDueNs) {
+                            LockSupport.parkNanos(nextDueNs - nowNs)
+                            if (!running.get() || Thread.currentThread().isInterrupted) break
+                        }
+                        val written = try {
+                            track.write(pcmOut, 0, decodedSamples, AudioTrack.WRITE_BLOCKING)
+                        } catch (e: IllegalStateException) {
+                            Log.w(TAG, "AudioTrack.write IllegalStateException: ${e.message}")
+                            0
+                        } catch (e: Exception) {
+                            Log.w(TAG, "AudioTrack.write threw exception: ${e.message}")
+                            AudioTrack.ERROR_DEAD_OBJECT
+                        }
+                        nextDueNs = maxOf(nextDueNs + FRAME_DURATION_MS * 1_000_000L, System.nanoTime())
+                        if (written < 0 && running.get()) {
+                            Log.w(TAG, "AudioTrack.write returned $written; recreating AudioTrack")
+                            recreateAudioTrack()
+                            try {
+                                Thread.sleep(20L)
+                            } catch (_: InterruptedException) {
+                                break
+                            }
+                        } else if (written == 0 && running.get()) {
+                            try {
+                                Thread.sleep(20L)
+                            } catch (_: InterruptedException) {
+                                break
+                            }
+                        }
+                    } else {
+                        try {
+                            Thread.sleep(20L)
+                        } catch (_: InterruptedException) {
+                            break
+                        }
                     }
                 }
             }, "WhisperLine-AudioPlayback").apply { start() }
@@ -306,17 +366,19 @@ class VoiceEngine(
 
                     if (read == FRAME_SAMPLES) {
                         retryCount = 0
-                        if (muted.get()) continue
+                        if (muted.get() || audioFocusPaused.get()) continue
                         try {
-                            val len = opusEncoder.encode(
-                                pcmBuffer,
-                                0,
-                                FRAME_SAMPLES,
-                                encodedBuffer,
-                                0,
-                                encodedBuffer.size
-                            )
-                            if (len > 0) {
+                            val len = synchronized(encoderLock) {
+                                opusEncoder.encode(
+                                    pcmBuffer,
+                                    0,
+                                    FRAME_SAMPLES,
+                                    encodedBuffer,
+                                    0,
+                                    encodedBuffer.size
+                                )
+                            }
+                            if (len > 2) {
                                 onEncodedFrame(encodedBuffer.copyOf(len))
                             }
                         } catch (e: Exception) {
@@ -364,7 +426,7 @@ class VoiceEngine(
     }
 
     fun onIncomingOpusFrame(seq: Long, opusBytes: ByteArray) {
-        if (!running.get() || opusBytes.isEmpty()) return
+        if (!running.get() || audioFocusPaused.get() || opusBytes.isEmpty()) return
         synchronized(jitterLock) {
             if (playoutStarted && seq < nextPlaySeq) return
             jitterBuffer[seq] = opusBytes
@@ -377,6 +439,16 @@ class VoiceEngine(
             if (!playoutStarted && jitterBuffer.size >= targetBufferFrames) {
                 playoutStarted = true
                 nextPlaySeq = jitterBuffer.firstKey()
+            }
+        }
+    }
+
+    fun setRelayMode(isRelay: Boolean) {
+        synchronized(encoderLock) {
+            encoder?.let { enc ->
+                enc.useInbandFEC = !isRelay
+                enc.packetLossPercent = if (isRelay) 0 else PACKET_LOSS_PERCENT
+                Log.d(TAG, "setRelayMode: isRelay=$isRelay (fec=${enc.useInbandFEC}, lossPct=${enc.packetLossPercent})")
             }
         }
     }
@@ -445,10 +517,12 @@ class VoiceEngine(
             jitterBuffer.clear()
             playoutStarted = false
             nextPlaySeq = -1L
-            targetBufferFrames = 3
+            targetBufferFrames = MIN_JITTER_FRAMES
         }
 
-        encoder = null
+        synchronized(encoderLock) {
+            encoder = null
+        }
         synchronized(decoderLock) {
             decoder = null
         }
@@ -457,6 +531,7 @@ class VoiceEngine(
     }
 
     private fun cleanupAudioRoutingAndFocus() {
+        audioFocusPaused.set(false)
         audioFocusRequest?.let { req ->
             try {
                 audioManager.abandonAudioFocusRequest(req)
@@ -465,41 +540,45 @@ class VoiceEngine(
             }
             audioFocusRequest = null
         }
-        try {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                audioManager.clearCommunicationDevice()
-            } else {
-                @Suppress("DEPRECATION")
-                audioManager.isSpeakerphoneOn = false
+        if (audioModeConfigured.compareAndSet(true, false)) {
+            try {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                    audioManager.clearCommunicationDevice()
+                } else {
+                    @Suppress("DEPRECATION")
+                    audioManager.isSpeakerphoneOn = false
+                }
+                audioManager.mode = previousAudioMode
+            } catch (e: Exception) {
+                Log.w(TAG, "cleanupAudioRoutingAndFocus: failed to restore audio mode: ${e.message}")
             }
-            audioManager.mode = previousAudioMode
-        } catch (e: Exception) {
-            Log.w(TAG, "cleanupAudioRoutingAndFocus: failed to restore audio mode: ${e.message}")
         }
     }
 
     private fun buildAudioRecord(): AudioRecord {
-        val minRecBytes = AudioRecord.getMinBufferSize(
+        val rawMin = AudioRecord.getMinBufferSize(
             SAMPLE_RATE,
             AudioFormat.CHANNEL_IN_MONO,
             AudioFormat.ENCODING_PCM_16BIT
-        ).coerceAtLeast(FRAME_SIZE_BYTES * 2)
+        )
+        val bufferSize = maxOf(if (rawMin > 0) rawMin * 2 else 0, FRAME_SIZE_BYTES * 4)
 
         return AudioRecord(
             MediaRecorder.AudioSource.VOICE_COMMUNICATION,
             SAMPLE_RATE,
             AudioFormat.CHANNEL_IN_MONO,
             AudioFormat.ENCODING_PCM_16BIT,
-            minRecBytes
+            bufferSize
         )
     }
 
     private fun buildAudioTrack(): AudioTrack {
-        val minTrackBytes = AudioTrack.getMinBufferSize(
+        val rawMin = AudioTrack.getMinBufferSize(
             SAMPLE_RATE,
             AudioFormat.CHANNEL_OUT_MONO,
             AudioFormat.ENCODING_PCM_16BIT
-        ).coerceAtLeast(FRAME_SIZE_BYTES * 3)
+        )
+        val bufferSize = maxOf(if (rawMin > 0) rawMin else 0, FRAME_SIZE_BYTES * 2)
 
         return AudioTrack.Builder()
             .setAudioAttributes(
@@ -515,27 +594,32 @@ class VoiceEngine(
                     .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
                     .build()
             )
-            .setBufferSizeInBytes(minTrackBytes)
+            .setBufferSizeInBytes(bufferSize)
             .setTransferMode(AudioTrack.MODE_STREAM)
             .setPerformanceMode(AudioTrack.PERFORMANCE_MODE_LOW_LATENCY)
             .build()
     }
 
     private fun attachAudioEffects(audioSessionId: Int) {
-        if (AcousticEchoCanceler.isAvailable()) {
-            aec = AcousticEchoCanceler.create(audioSessionId)?.apply {
-                enabled = true
+        try {
+            if (AcousticEchoCanceler.isAvailable()) {
+                aec = AcousticEchoCanceler.create(audioSessionId)?.apply {
+                    enabled = true
+                }
             }
+        } catch (e: Exception) {
+            Log.w(TAG, "attachAudioEffects: failed to attach AEC: ${e.message}")
+            aec = null
         }
-        if (NoiseSuppressor.isAvailable()) {
-            ns = NoiseSuppressor.create(audioSessionId)?.apply {
-                enabled = true
+        try {
+            if (NoiseSuppressor.isAvailable()) {
+                ns = NoiseSuppressor.create(audioSessionId)?.apply {
+                    enabled = true
+                }
             }
-        }
-        if (AutomaticGainControl.isAvailable()) {
-            agc = AutomaticGainControl.create(audioSessionId)?.apply {
-                enabled = true
-            }
+        } catch (e: Exception) {
+            Log.w(TAG, "attachAudioEffects: failed to attach NS: ${e.message}")
+            ns = null
         }
     }
 
@@ -550,11 +634,6 @@ class VoiceEngine(
         } catch (_: Exception) {
         }
         ns = null
-        try {
-            agc?.release()
-        } catch (_: Exception) {
-        }
-        agc = null
     }
 
     private fun releaseAudioRecordLocked() {
@@ -632,17 +711,27 @@ class VoiceEngine(
     private fun applySpeakerphoneRouting(enabled: Boolean) {
         try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                val targetType = if (enabled) {
-                    AudioDeviceInfo.TYPE_BUILTIN_SPEAKER
+                val devices = audioManager.availableCommunicationDevices
+                if (enabled) {
+                    val speaker = devices.firstOrNull { it.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER }
+                    if (speaker != null) {
+                        audioManager.setCommunicationDevice(speaker)
+                    }
                 } else {
-                    AudioDeviceInfo.TYPE_BUILTIN_EARPIECE
-                }
-                val device = audioManager.availableCommunicationDevices
-                    .firstOrNull { it.type == targetType }
-                if (device != null) {
-                    audioManager.setCommunicationDevice(device)
-                } else if (!enabled) {
-                    audioManager.clearCommunicationDevice()
+                    val preferredHeadsetTypes = listOf(
+                        AudioDeviceInfo.TYPE_BLE_HEADSET,
+                        AudioDeviceInfo.TYPE_BLUETOOTH_SCO,
+                        AudioDeviceInfo.TYPE_USB_HEADSET,
+                        AudioDeviceInfo.TYPE_WIRED_HEADSET
+                    )
+                    val headset = preferredHeadsetTypes.firstNotNullOfOrNull { type ->
+                        devices.firstOrNull { it.type == type }
+                    }
+                    if (headset != null) {
+                        audioManager.setCommunicationDevice(headset)
+                    } else {
+                        audioManager.clearCommunicationDevice()
+                    }
                 }
             } else {
                 @Suppress("DEPRECATION")
@@ -656,15 +745,16 @@ class VoiceEngine(
         private const val TAG = "VoiceEngine"
         const val SAMPLE_RATE = 16000
         const val CHANNELS = 1
-        const val FRAME_DURATION_MS = 20
-        const val FRAME_SAMPLES = 320
+        const val FRAME_DURATION_MS = 40
+        const val FRAME_SAMPLES = 640
         const val FRAME_SIZE_BYTES = FRAME_SAMPLES * 2
-        const val BITRATE_BPS = 20000
-        const val PACKET_LOSS_PERCENT = 10
-        const val COMPLEXITY = 3
+        const val BITRATE_BPS = 12000
+        const val PACKET_LOSS_PERCENT = 12
+        const val COMPLEXITY = 4
+        private const val DECODER_MAX_SAMPLES = 960
         private const val MIN_JITTER_FRAMES = 2
-        private const val MAX_JITTER_FRAMES = 6
-        private const val MAX_STORED_FRAMES = 18
+        private const val MAX_JITTER_FRAMES = 4
+        private const val MAX_STORED_FRAMES = 10
         private const val MAX_OPUS_PACKET_BYTES = 1275
         private const val MAX_RECORD_RETRIES = 3
         private const val RECORD_RECOVERY_BACKOFF_MS = 150L

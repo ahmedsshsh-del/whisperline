@@ -26,8 +26,12 @@ class BootReceiver : BroadcastReceiver() {
         }
         Log.d(TAG, "onReceive($action): paired peer present, starting CallForegroundService")
         ServiceWatchdogReceiver.schedule(context.applicationContext)
-        val serviceIntent = Intent(context.applicationContext, CallForegroundService::class.java)
-        ContextCompat.startForegroundService(context.applicationContext, serviceIntent)
+        try {
+            val serviceIntent = Intent(context.applicationContext, CallForegroundService::class.java)
+            ContextCompat.startForegroundService(context.applicationContext, serviceIntent)
+        } catch (e: Exception) {
+            Log.w(TAG, "onReceive($action): failed to start CallForegroundService: ${e.message}")
+        }
     }
 
     companion object {

@@ -43,6 +43,7 @@ class MainActivity : ComponentActivity() {
 
     private var boundService: CallForegroundService? = null
     private var isBound = false
+    private var pendingAcceptCall = false
     private var needsFullScreenIntentPermission by mutableStateOf(false)
     private var needsOverlayPermission by mutableStateOf(false)
     private var needsBatteryOptimizationExemption by mutableStateOf(false)
@@ -52,6 +53,10 @@ class MainActivity : ComponentActivity() {
             val binder = service as? CallForegroundService.LocalBinder ?: return
             boundService = binder.getService()
             isBound = true
+            if (pendingAcceptCall) {
+                pendingAcceptCall = false
+                boundService?.acceptIncomingCall()
+            }
         }
 
         override fun onServiceDisconnected(name: ComponentName?) {
@@ -66,13 +71,24 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        applyLockscreenFlags(keepScreenOn = intent?.getBooleanExtra("incoming_call", false) == true)
+        val isIncoming = intent?.getBooleanExtra("incoming_call", false) == true
+        val acceptFromIntent = intent?.getBooleanExtra("accept_call", false) == true
+        applyLockscreenFlags(isRingingIn = isIncoming, inCall = isIncoming || acceptFromIntent)
         enableEdgeToEdge()
         requestRequiredPermissions()
         updateFullScreenIntentStatus()
         updateOverlayPermissionStatus()
         updateBatteryOptimizationStatus()
         startAndBindCallService()
+        if (acceptFromIntent) {
+            intent?.removeExtra("accept_call")
+            val svc = boundService ?: CallServiceHolder.service.value
+            if (svc != null) {
+                svc.acceptIncomingCall()
+            } else {
+                pendingAcceptCall = true
+            }
+        }
 
         setContent {
             WhisperLineTheme {
@@ -86,7 +102,7 @@ class MainActivity : ComponentActivity() {
 
                 LaunchedEffect(uiState.callState) {
                     val isRingingIn = uiState.callState == CallConnectionState.RINGING_IN
-                    applyLockscreenFlags(keepScreenOn = isRingingIn || inCall)
+                    applyLockscreenFlags(isRingingIn = isRingingIn, inCall = inCall)
                 }
 
                 if (inCall) {
@@ -159,22 +175,42 @@ class MainActivity : ComponentActivity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
-        if (intent.getBooleanExtra("incoming_call", false)) {
-            Log.d("MainActivity", "onNewIntent: launched for incoming call")
-            applyLockscreenFlags(keepScreenOn = true)
+        val isIncoming = intent.getBooleanExtra("incoming_call", false)
+        val acceptFromIntent = intent.getBooleanExtra("accept_call", false)
+        if (isIncoming || acceptFromIntent) {
+            Log.d("MainActivity", "onNewIntent: launched for incoming=$isIncoming accept=$acceptFromIntent")
+            applyLockscreenFlags(isRingingIn = isIncoming, inCall = true)
+        }
+        if (acceptFromIntent) {
+            intent.removeExtra("accept_call")
+            val svc = boundService ?: CallServiceHolder.service.value
+            if (svc != null) {
+                svc.acceptIncomingCall()
+            } else {
+                pendingAcceptCall = true
+            }
         }
     }
 
-    private fun applyLockscreenFlags(keepScreenOn: Boolean) {
+    private fun applyLockscreenFlags(isRingingIn: Boolean, inCall: Boolean) {
+        val showOverLock = isRingingIn || inCall
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
-            setShowWhenLocked(true)
-            setTurnScreenOn(true)
+            setShowWhenLocked(showOverLock)
+            setTurnScreenOn(isRingingIn)
         }
         @Suppress("DEPRECATION")
-        val lockFlags = WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED or
-            WindowManager.LayoutParams.FLAG_TURN_SCREEN_ON
-        window.addFlags(lockFlags)
-        if (keepScreenOn) {
+        if (showOverLock) {
+            window.addFlags(WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED)
+        } else {
+            window.clearFlags(WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED)
+        }
+        @Suppress("DEPRECATION")
+        if (isRingingIn) {
+            window.addFlags(WindowManager.LayoutParams.FLAG_TURN_SCREEN_ON)
+        } else {
+            window.clearFlags(WindowManager.LayoutParams.FLAG_TURN_SCREEN_ON)
+        }
+        if (showOverLock) {
             window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         } else {
             window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
