@@ -4,6 +4,7 @@ import android.Manifest
 import android.content.Context
 import android.content.pm.PackageManager
 import android.media.AudioAttributes
+import android.media.AudioDeviceCallback
 import android.media.AudioDeviceInfo
 import android.media.AudioFocusRequest
 import android.media.AudioFormat
@@ -14,6 +15,8 @@ import android.media.MediaRecorder
 import android.media.audiofx.AcousticEchoCanceler
 import android.media.audiofx.NoiseSuppressor
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import android.os.Process
 import android.util.Log
 import androidx.core.content.ContextCompat
@@ -34,12 +37,57 @@ class VoiceEngine(
     private val onError: ((String) -> Unit)? = null
 ) {
     private val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+    private val mainHandler = Handler(Looper.getMainLooper())
+
+    var onSpeakerStateChanged: ((Boolean) -> Unit)? = null
 
     private val running = AtomicBoolean(false)
     private val muted = AtomicBoolean(false)
     private val speakerOn = AtomicBoolean(false)
     private val audioFocusPaused = AtomicBoolean(false)
     private val audioModeConfigured = AtomicBoolean(false)
+    private val audioDeviceCallbackRegistered = AtomicBoolean(false)
+
+    private val audioDeviceCallback = object : AudioDeviceCallback() {
+        override fun onAudioDevicesAdded(addedDevices: Array<out AudioDeviceInfo>) {
+            if (!running.get()) return
+            val headset = addedDevices.firstOrNull { it.isSink && isHeadsetType(it.type) } ?: return
+            Log.d(TAG, "Headset/earbuds connected mid-call (${headset.type}); switching audio route")
+            speakerOn.set(false)
+            applySpeakerphoneRouting(false)
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S &&
+                headset.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO
+            ) {
+                try {
+                    @Suppress("DEPRECATION")
+                    audioManager.startBluetoothSco()
+                    @Suppress("DEPRECATION")
+                    audioManager.isBluetoothScoOn = true
+                } catch (e: Exception) {
+                    Log.w(TAG, "Failed to start Bluetooth SCO on headset add: ${e.message}")
+                }
+            }
+            onSpeakerStateChanged?.invoke(false)
+        }
+
+        override fun onAudioDevicesRemoved(removedDevices: Array<out AudioDeviceInfo>) {
+            if (!running.get()) return
+            val removedHeadset = removedDevices.firstOrNull { it.isSink && isHeadsetType(it.type) } ?: return
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S &&
+                removedHeadset.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO
+            ) {
+                try {
+                    @Suppress("DEPRECATION")
+                    audioManager.isBluetoothScoOn = false
+                    @Suppress("DEPRECATION")
+                    audioManager.stopBluetoothSco()
+                } catch (e: Exception) {
+                    Log.w(TAG, "Failed to stop Bluetooth SCO on headset remove: ${e.message}")
+                }
+            }
+            applySpeakerphoneRouting(speakerOn.get())
+        }
+    }
 
     private var encoder: OpusEncoder? = null
     private var decoder: OpusDecoder? = null
@@ -114,6 +162,14 @@ class VoiceEngine(
                 Log.d(TAG, "start: audio focus granted (AUDIOFOCUS_GAIN_TRANSIENT_EXCLUSIVE)")
             } else {
                 Log.w(TAG, "start: audio focus not granted (result=$focusResult)")
+            }
+            if (audioDeviceCallbackRegistered.compareAndSet(false, true)) {
+                try {
+                    audioManager.registerAudioDeviceCallback(audioDeviceCallback, mainHandler)
+                } catch (e: Exception) {
+                    audioDeviceCallbackRegistered.set(false)
+                    Log.w(TAG, "start: failed to register AudioDeviceCallback: ${e.message}")
+                }
             }
             applySpeakerphoneRouting(speakerOn.get())
 
@@ -532,6 +588,13 @@ class VoiceEngine(
 
     private fun cleanupAudioRoutingAndFocus() {
         audioFocusPaused.set(false)
+        if (audioDeviceCallbackRegistered.compareAndSet(true, false)) {
+            try {
+                audioManager.unregisterAudioDeviceCallback(audioDeviceCallback)
+            } catch (e: Exception) {
+                Log.w(TAG, "cleanupAudioRoutingAndFocus: failed to unregister AudioDeviceCallback: ${e.message}")
+            }
+        }
         audioFocusRequest?.let { req ->
             try {
                 audioManager.abandonAudioFocusRequest(req)
@@ -545,6 +608,10 @@ class VoiceEngine(
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
                     audioManager.clearCommunicationDevice()
                 } else {
+                    @Suppress("DEPRECATION")
+                    audioManager.isBluetoothScoOn = false
+                    @Suppress("DEPRECATION")
+                    audioManager.stopBluetoothSco()
                     @Suppress("DEPRECATION")
                     audioManager.isSpeakerphoneOn = false
                 }
@@ -708,6 +775,18 @@ class VoiceEngine(
         }
     }
 
+    private fun isHeadsetType(type: Int): Boolean {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+            type == AudioDeviceInfo.TYPE_BLE_HEADSET
+        ) {
+            return true
+        }
+        return type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO ||
+            type == AudioDeviceInfo.TYPE_USB_HEADSET ||
+            type == AudioDeviceInfo.TYPE_WIRED_HEADSET ||
+            type == AudioDeviceInfo.TYPE_WIRED_HEADPHONES
+    }
+
     private fun applySpeakerphoneRouting(enabled: Boolean) {
         try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
@@ -718,24 +797,47 @@ class VoiceEngine(
                         audioManager.setCommunicationDevice(speaker)
                     }
                 } else {
-                    val preferredHeadsetTypes = listOf(
+                    val preferredTypes = listOf(
                         AudioDeviceInfo.TYPE_BLE_HEADSET,
                         AudioDeviceInfo.TYPE_BLUETOOTH_SCO,
                         AudioDeviceInfo.TYPE_USB_HEADSET,
-                        AudioDeviceInfo.TYPE_WIRED_HEADSET
+                        AudioDeviceInfo.TYPE_WIRED_HEADSET,
+                        AudioDeviceInfo.TYPE_BUILTIN_EARPIECE
                     )
-                    val headset = preferredHeadsetTypes.firstNotNullOfOrNull { type ->
+                    val preferred = preferredTypes.firstNotNullOfOrNull { type ->
                         devices.firstOrNull { it.type == type }
                     }
-                    if (headset != null) {
-                        audioManager.setCommunicationDevice(headset)
+                    if (preferred != null) {
+                        audioManager.setCommunicationDevice(preferred)
                     } else {
                         audioManager.clearCommunicationDevice()
                     }
                 }
             } else {
-                @Suppress("DEPRECATION")
-                audioManager.isSpeakerphoneOn = enabled
+                if (enabled) {
+                    @Suppress("DEPRECATION")
+                    audioManager.isBluetoothScoOn = false
+                    @Suppress("DEPRECATION")
+                    audioManager.stopBluetoothSco()
+                    @Suppress("DEPRECATION")
+                    audioManager.isSpeakerphoneOn = true
+                } else {
+                    @Suppress("DEPRECATION")
+                    audioManager.isSpeakerphoneOn = false
+                    val hasBtSco = audioManager.getDevices(AudioManager.GET_DEVICES_OUTPUTS)
+                        .any { it.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO }
+                    if (hasBtSco) {
+                        @Suppress("DEPRECATION")
+                        audioManager.startBluetoothSco()
+                        @Suppress("DEPRECATION")
+                        audioManager.isBluetoothScoOn = true
+                    } else {
+                        @Suppress("DEPRECATION")
+                        audioManager.isBluetoothScoOn = false
+                        @Suppress("DEPRECATION")
+                        audioManager.stopBluetoothSco()
+                    }
+                }
             }
         } catch (_: Exception) {
         }

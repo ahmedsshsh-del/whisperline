@@ -139,6 +139,7 @@ class MainActivity : ComponentActivity() {
                                 onRenamePartner = { newName ->
                                     activeService?.updatePeerName(newName)
                                 },
+                                onClearCallLog = { activeService?.clearCallLog() },
                                 onDismissError = { activeService?.clearError() }
                             )
                         }

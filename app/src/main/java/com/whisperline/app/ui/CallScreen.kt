@@ -39,6 +39,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.whisperline.app.crypto.UsageFormatter
 import com.whisperline.app.network.CallConnectionState
 import com.whisperline.app.service.WhisperUiState
 import com.whisperline.app.ui.theme.WhisperAmber
@@ -172,7 +173,7 @@ fun CallScreen(
                     ) {
                         Row(
                             modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
-                            horizontalArrangement = Arrangement.spacedBy(20.dp)
+                            horizontalArrangement = Arrangement.spacedBy(16.dp)
                         ) {
                             Text(
                                 text = "TX: ${state.packetsSent} pkts",
@@ -185,6 +186,13 @@ fun CallScreen(
                                 style = MaterialTheme.typography.labelMedium,
                                 fontFamily = FontFamily.Monospace,
                                 color = WhisperMutedText
+                            )
+                            Text(
+                                text = UsageFormatter.formatBytes(state.callBytesTotal),
+                                style = MaterialTheme.typography.labelMedium,
+                                fontFamily = FontFamily.Monospace,
+                                fontWeight = FontWeight.SemiBold,
+                                color = WhisperEmerald
                             )
                         }
                     }

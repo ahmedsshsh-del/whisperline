@@ -60,10 +60,15 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.whisperline.app.crypto.CallLogEntry
+import com.whisperline.app.crypto.UsageFormatter
 import com.whisperline.app.service.WhisperUiState
 import com.whisperline.app.ui.theme.WhisperAmber
 import com.whisperline.app.ui.theme.WhisperEmerald
 import com.whisperline.app.ui.theme.WhisperMutedText
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 
 @Composable
 fun HomeScreen(
@@ -82,6 +87,7 @@ fun HomeScreen(
     onStartManualCall: (String) -> Unit,
     onSaveRelayAddress: (String) -> Unit,
     onRenamePartner: (String) -> Unit,
+    onClearCallLog: () -> Unit = {},
     onDismissError: () -> Unit
 ) {
     val clipboard = LocalClipboardManager.current
@@ -89,6 +95,7 @@ fun HomeScreen(
     var tokenInput by remember { mutableStateOf("") }
     var relayExpanded by remember { mutableStateOf(false) }
     var relayInput by remember(state.relayAddress) { mutableStateOf(state.relayAddress) }
+    var usageExpanded by remember { mutableStateOf(false) }
     var showRenameDialog by remember { mutableStateOf(false) }
     var renameInput by remember { mutableStateOf("") }
 
@@ -726,6 +733,16 @@ fun HomeScreen(
                     }
                 }
             }
+
+            // Encrypted Call Usage & Log Card
+            CallUsageLogCard(
+                totalDurationSec = state.totalLoggedDurationSec,
+                totalBytes = state.totalLoggedBytes,
+                entries = state.callLogs,
+                expanded = usageExpanded,
+                onToggleExpanded = { usageExpanded = !usageExpanded },
+                onClear = onClearCallLog
+            )
         }
 
         if (showRenameDialog && state.pairedPeer != null) {
@@ -761,6 +778,215 @@ fun HomeScreen(
                     }
                 }
             )
+        }
+    }
+}
+
+@Composable
+private fun CallUsageLogCard(
+    totalDurationSec: Long,
+    totalBytes: Long,
+    entries: List<CallLogEntry>,
+    expanded: Boolean,
+    onToggleExpanded: () -> Unit,
+    onClear: () -> Unit
+) {
+    val timeFormatter = remember { SimpleDateFormat("MMM d, HH:mm", Locale.getDefault()) }
+
+    Card(
+        modifier = Modifier.fillMaxWidth(),
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+        shape = RoundedCornerShape(16.dp)
+    ) {
+        Column(
+            modifier = Modifier.padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clickable { onToggleExpanded() },
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "Call Usage & Log",
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                    Text(
+                        text = if (entries.isEmpty()) {
+                            "Encrypted local call & data telemetry"
+                        } else {
+                            "${entries.size} recent ${if (entries.size == 1) "call" else "calls"} logged"
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = WhisperMutedText
+                    )
+                }
+                Icon(
+                    imageVector = if (expanded) Icons.Default.ExpandLess else Icons.Default.ExpandMore,
+                    contentDescription = if (expanded) "Collapse call log" else "Expand call log",
+                    tint = WhisperMutedText
+                )
+            }
+
+            // Prominent totals row
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Surface(
+                    color = MaterialTheme.colorScheme.surfaceVariant,
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp)) {
+                        Text(
+                            text = "TOTAL TIME",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = WhisperMutedText,
+                            letterSpacing = 0.8.sp
+                        )
+                        Spacer(modifier = Modifier.height(2.dp))
+                        Text(
+                            text = UsageFormatter.formatDuration(totalDurationSec),
+                            style = MaterialTheme.typography.titleMedium,
+                            fontFamily = FontFamily.Monospace,
+                            fontWeight = FontWeight.Bold,
+                            color = WhisperEmerald
+                        )
+                    }
+                }
+
+                Surface(
+                    color = MaterialTheme.colorScheme.surfaceVariant,
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp)) {
+                        Text(
+                            text = "TOTAL DATA",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = WhisperMutedText,
+                            letterSpacing = 0.8.sp
+                        )
+                        Spacer(modifier = Modifier.height(2.dp))
+                        Text(
+                            text = UsageFormatter.formatBytes(totalBytes),
+                            style = MaterialTheme.typography.titleMedium,
+                            fontFamily = FontFamily.Monospace,
+                            fontWeight = FontWeight.Bold,
+                            color = MaterialTheme.colorScheme.onSurface
+                        )
+                    }
+                }
+            }
+
+            AnimatedVisibility(visible = expanded) {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.4f))
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Text(
+                            text = "Recent Calls",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = WhisperMutedText
+                        )
+                        TextButton(
+                            onClick = onClear,
+                            enabled = entries.isNotEmpty() || totalDurationSec > 0L || totalBytes > 0L
+                        ) {
+                            Text("Clear")
+                        }
+                    }
+
+                    if (entries.isEmpty()) {
+                        Text(
+                            text = "No calls logged yet.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = WhisperMutedText
+                        )
+                    } else {
+                        entries.forEachIndexed { index, entry ->
+                            if (index > 0) {
+                                HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.25f))
+                            }
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(vertical = 4.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Column(
+                                    modifier = Modifier.weight(1f),
+                                    verticalArrangement = Arrangement.spacedBy(2.dp)
+                                ) {
+                                    Text(
+                                        text = entry.partnerName,
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        fontWeight = FontWeight.SemiBold,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                    ) {
+                                        Text(
+                                            text = if (entry.isOutgoing) "Outgoing" else "Incoming",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = if (entry.isOutgoing) WhisperEmerald else WhisperAmber
+                                        )
+                                        Text(
+                                            text = "•",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = WhisperMutedText
+                                        )
+                                        Text(
+                                            text = if (entry.viaRelay) "Relay" else "Direct",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = WhisperMutedText
+                                        )
+                                        if (entry.timestampMs > 0L) {
+                                            Text(
+                                                text = "• ${timeFormatter.format(Date(entry.timestampMs))}",
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = WhisperMutedText
+                                            )
+                                        }
+                                    }
+                                }
+
+                                Column(
+                                    horizontalAlignment = Alignment.End,
+                                    verticalArrangement = Arrangement.spacedBy(2.dp)
+                                ) {
+                                    Text(
+                                        text = UsageFormatter.formatDuration(entry.durationSec),
+                                        style = MaterialTheme.typography.bodySmall,
+                                        fontFamily = FontFamily.Monospace,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = MaterialTheme.colorScheme.onSurface
+                                    )
+                                    Text(
+                                        text = UsageFormatter.formatBytes(entry.totalBytes),
+                                        style = MaterialTheme.typography.labelSmall,
+                                        fontFamily = FontFamily.Monospace,
+                                        color = WhisperMutedText
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 }

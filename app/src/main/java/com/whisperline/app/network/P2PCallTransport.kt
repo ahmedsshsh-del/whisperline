@@ -120,6 +120,8 @@ class P2PCallTransport(
 
     private val txControlSeq = AtomicLong(1L)
     private val txAudioSeq = AtomicLong(1L)
+    private val callTxBytes = AtomicLong(0L)
+    private val callRxBytes = AtomicLong(0L)
     private val lastPunchEchoMs = AtomicLong(0L)
     private val lastPeerActivityMs = AtomicLong(0L)
     private val rxControlWindow = ReplayWindow()
@@ -682,6 +684,10 @@ class P2PCallTransport(
         }
     }
 
+    fun getCallTxBytes(): Long = callTxBytes.get()
+
+    fun getCallRxBytes(): Long = callRxBytes.get()
+
     private suspend fun sendPacketToPeer(wlPacket: ByteArray) {
         if (_isUsingRelay.value) {
             if (parseWebSocketUrl(relayAddressString) != null) {
@@ -698,7 +704,11 @@ class P2PCallTransport(
                 }
                 val wrapped = wrapRelayForwardPacket(wlPacket) ?: return
                 val queued = ws.send(ByteString.of(*wrapped))
-                if (!queued) {
+                if (queued) {
+                    if (_state.value == CallConnectionState.CONNECTED) {
+                        callTxBytes.addAndGet((24 + wlPacket.size).toLong())
+                    }
+                } else {
                     Log.w(TAG, "sendPacketToPeer: WebSocket send returned false; triggering fast reconnect")
                     _relayConnected.value = false
                     scheduleWebSocketReconnect()
@@ -709,11 +719,17 @@ class P2PCallTransport(
             if (relayAddr != null) {
                 val wrapped = wrapRelayForwardPacket(wlPacket) ?: return
                 router.send(wrapped, relayAddr)
+                if (_state.value == CallConnectionState.CONNECTED) {
+                    callTxBytes.addAndGet((24 + wlPacket.size).toLong())
+                }
                 return
             }
         }
         val target = activePeerAddress ?: return
         router.send(wlPacket, target)
+        if (_state.value == CallConnectionState.CONNECTED) {
+            callTxBytes.addAndGet(wlPacket.size.toLong())
+        }
     }
 
     fun onNetworkChanged() {
@@ -1084,6 +1100,8 @@ class P2PCallTransport(
         setUsingRelay(false, "prepareSession")
         txControlSeq.set(1L)
         txAudioSeq.set(1L)
+        callTxBytes.set(0L)
+        callRxBytes.set(0L)
         lastPunchEchoMs.set(0L)
         lastPeerActivityMs.set(0L)
         rxControlWindow.reset()
@@ -1656,6 +1674,9 @@ class P2PCallTransport(
 
         if (!rxControlWindow.accept(seq)) return
         if (plaintext.isEmpty()) return
+        if (_state.value == CallConnectionState.CONNECTED) {
+            callRxBytes.addAndGet((data.size + if (fromRelay) 24 else 0).toLong())
+        }
         lastPeerActivityMs.set(System.currentTimeMillis())
         if (fromRelay && !_isUsingRelay.value) {
             setUsingRelay(true, "received packet via relay")
@@ -1721,6 +1742,9 @@ class P2PCallTransport(
         if (_state.value == CallConnectionState.RINGING_OUT) {
             _state.value = CallConnectionState.CONNECTED
             onCallAccepted?.invoke()
+        }
+        if (_state.value == CallConnectionState.CONNECTED) {
+            callRxBytes.addAndGet((data.size + if (fromRelay) 24 else 0).toLong())
         }
         onAudioFrameReceived?.invoke(seq, opusFrame)
     }
@@ -1803,6 +1827,8 @@ class P2PCallTransport(
         setUsingRelay(false, "endCallInternal")
         txControlSeq.set(1L)
         txAudioSeq.set(1L)
+        callTxBytes.set(0L)
+        callRxBytes.set(0L)
         rxControlWindow.reset()
         rxAudioWindow.reset()
         val (ephPriv, ephPub) = CallCrypto.generateEphemeralKeyPair()

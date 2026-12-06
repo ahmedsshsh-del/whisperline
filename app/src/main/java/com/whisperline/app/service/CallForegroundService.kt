@@ -25,6 +25,8 @@ import androidx.core.content.ContextCompat
 import com.whisperline.app.MainActivity
 import com.whisperline.app.audio.RingtonePlayer
 import com.whisperline.app.audio.VoiceEngine
+import com.whisperline.app.crypto.CallLogEntry
+import com.whisperline.app.crypto.CallLogManager
 import com.whisperline.app.crypto.IdentityManager
 import com.whisperline.app.crypto.PairedPeer
 import com.whisperline.app.crypto.PairingPayload
@@ -59,11 +61,15 @@ data class WhisperUiState(
     val isMuted: Boolean = false,
     val isSpeakerOn: Boolean = false,
     val callDurationSec: Long = 0L,
+    val callBytesTotal: Long = 0L,
     val packetsSent: Long = 0L,
     val packetsRx: Long = 0L,
     val relayAddress: String = "",
     val relayConnected: Boolean = false,
     val isUsingRelay: Boolean = false,
+    val totalLoggedDurationSec: Long = 0L,
+    val totalLoggedBytes: Long = 0L,
+    val callLogs: List<CallLogEntry> = emptyList(),
     val errorMessage: String? = null
 )
 
@@ -99,6 +105,7 @@ class CallForegroundService : Service() {
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
 
     private lateinit var identityManager: IdentityManager
+    private lateinit var callLogManager: CallLogManager
     private lateinit var transport: P2PCallTransport
     private lateinit var voiceEngine: VoiceEngine
     private lateinit var ringtonePlayer: RingtonePlayer
@@ -130,6 +137,12 @@ class CallForegroundService : Service() {
 
     @Volatile
     private var isBackgroundListening: Boolean = false
+
+    @Volatile
+    private var currentCallWasOutgoing: Boolean = false
+
+    @Volatile
+    private var currentCallConnected: Boolean = false
 
     private val wakeEventReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
@@ -187,9 +200,23 @@ class CallForegroundService : Service() {
         }
 
         identityManager = IdentityManager(this)
+        callLogManager = CallLogManager(this)
         ringtonePlayer = RingtonePlayer(this)
         voiceEngine = VoiceEngine(this) { err ->
             updateUiState { it.copy(errorMessage = err) }
+        }.apply {
+            onSpeakerStateChanged = { isSpk ->
+                updateUiState { it.copy(isSpeakerOn = isSpk) }
+            }
+        }
+
+        val initialUsage = callLogManager.getSummary()
+        updateUiState {
+            it.copy(
+                totalLoggedDurationSec = initialUsage.totalDurationSec,
+                totalLoggedBytes = initialUsage.totalBytes,
+                callLogs = initialUsage.entries
+            )
         }
 
         initTransport()
@@ -294,12 +321,15 @@ class CallForegroundService : Service() {
                 resetEndedJob?.cancel()
                 presenceRefreshJob?.cancel()
                 isBackgroundListening = false
+                currentCallWasOutgoing = false
+                currentCallConnected = false
                 acquireWakeLock()
                 acquireScreenWakeLock()
                 updateUiState {
                     it.copy(
                         callState = CallConnectionState.RINGING_IN,
                         callDurationSec = 0L,
+                        callBytesTotal = 0L,
                         packetsSent = 0L,
                         packetsRx = 0L,
                         errorMessage = null
@@ -504,10 +534,13 @@ class CallForegroundService : Service() {
         resetEndedJob?.cancel()
         presenceRefreshJob?.cancel()
         isBackgroundListening = false
+        currentCallWasOutgoing = true
+        currentCallConnected = false
         updateUiState {
             it.copy(
                 callState = CallConnectionState.DISCOVERING,
                 callDurationSec = 0L,
+                callBytesTotal = 0L,
                 packetsSent = 0L,
                 packetsRx = 0L,
                 errorMessage = null
@@ -543,10 +576,13 @@ class CallForegroundService : Service() {
         resetEndedJob?.cancel()
         presenceRefreshJob?.cancel()
         isBackgroundListening = false
+        currentCallWasOutgoing = true
+        currentCallConnected = false
         updateUiState {
             it.copy(
                 callState = CallConnectionState.DISCOVERING,
                 callDurationSec = 0L,
+                callBytesTotal = 0L,
                 packetsSent = 0L,
                 packetsRx = 0L,
                 errorMessage = null
@@ -655,6 +691,17 @@ class CallForegroundService : Service() {
         updateUiState { it.copy(errorMessage = null) }
     }
 
+    fun clearCallLog() {
+        val summary = callLogManager.clearLog()
+        updateUiState {
+            it.copy(
+                totalLoggedDurationSec = summary.totalDurationSec,
+                totalLoggedBytes = summary.totalBytes,
+                callLogs = summary.entries
+            )
+        }
+    }
+
     fun updatePeerName(newLabel: String) {
         val updated = identityManager.updatePeerLabel(newLabel) ?: return
         updateUiState { it.copy(pairedPeer = updated) }
@@ -708,6 +755,7 @@ class CallForegroundService : Service() {
 
     private fun startActiveCallAudio() {
         if (!activeAudioStarted.compareAndSet(false, true)) return
+        currentCallConnected = true
         acquireWakeLock()
         if (_uiState.value.callState != CallConnectionState.CONNECTED &&
             transport.state.value == CallConnectionState.CONNECTED
@@ -762,7 +810,13 @@ class CallForegroundService : Service() {
                 delay(1000L)
                 if (transport.state.value != CallConnectionState.CONNECTED) break
                 elapsedSec++
-                updateUiState { it.copy(callDurationSec = it.callDurationSec + 1L) }
+                val bytesTotal = transport.getCallTxBytes() + transport.getCallRxBytes()
+                updateUiState {
+                    it.copy(
+                        callDurationSec = it.callDurationSec + 1L,
+                        callBytesTotal = bytesTotal
+                    )
+                }
                 if (elapsedSec % 1800L == 0L) {
                     renewWakeLock()
                 }
@@ -784,6 +838,29 @@ class CallForegroundService : Service() {
     }
 
     private fun handleCallEnded(reason: String) {
+        val wasConnected = currentCallConnected
+        currentCallConnected = false
+        val durationSec = _uiState.value.callDurationSec
+        val txBytes = transport.getCallTxBytes()
+        val rxBytes = transport.getCallRxBytes()
+        val viaRelay = transport.isUsingRelay.value || _uiState.value.isUsingRelay
+        val updatedSummary = if (wasConnected || durationSec > 0L) {
+            val partnerName = _uiState.value.pairedPeer?.label ?: "Paired Partner"
+            callLogManager.recordCall(
+                CallLogEntry(
+                    timestampMs = System.currentTimeMillis(),
+                    partnerName = partnerName,
+                    durationSec = durationSec,
+                    bytesTx = txBytes,
+                    bytesRx = rxBytes,
+                    isOutgoing = currentCallWasOutgoing,
+                    viaRelay = viaRelay
+                )
+            )
+        } else {
+            null
+        }
+
         notificationManager.cancel(NOTIFICATION_ID_INCOMING)
         releaseScreenWakeLock()
         stopActiveCallAudio()
@@ -793,8 +870,12 @@ class CallForegroundService : Service() {
         updateUiState {
             it.copy(
                 callState = CallConnectionState.ENDED,
+                callBytesTotal = 0L,
                 isMuted = false,
                 isSpeakerOn = false,
+                totalLoggedDurationSec = updatedSummary?.totalDurationSec ?: it.totalLoggedDurationSec,
+                totalLoggedBytes = updatedSummary?.totalBytes ?: it.totalLoggedBytes,
+                callLogs = updatedSummary?.entries ?: it.callLogs,
                 errorMessage = if (reason == "Call ended" || reason == "Call rejected") null else reason
             )
         }
