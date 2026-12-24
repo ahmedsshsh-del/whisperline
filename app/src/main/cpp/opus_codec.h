@@ -11,21 +11,22 @@ namespace whisperline {
 
 /**
  * Native libopus VOIP codec wrapper:
- *  - 48,000 Hz, Mono, 20 ms frames (960 samples)
- *  - OPUS_APPLICATION_VOIP, OPUS_SIGNAL_VOICE
- *  - In-band FEC enabled, DTX enabled, dynamic expected packet loss %, adaptive bitrate (16–32 kbps)
+ *  - 48,000 Hz, Mono, 40 ms frames (1920 samples)
+ *  - OPUS_APPLICATION_VOIP, OPUS_SIGNAL_VOICE, OPUS_BANDWIDTH_WIDEBAND
+ *  - In-band FEC enabled, DTX enabled, dynamic expected packet loss %, adaptive bitrate (9–16 kbps)
  *  - Supports normal decode, in-band FEC recovery, and Packet Loss Concealment (PLC)
  */
 class OpusCodec {
 public:
     static constexpr int kSampleRate = 48000;
     static constexpr int kChannels = 1;
-    static constexpr int kFrameDurationMs = 20;
-    static constexpr int kFrameSamples = (kSampleRate * kFrameDurationMs) / 1000; // 960
+    static constexpr int kFrameDurationMs = 40;
+    static constexpr int kFrameSamples = (kSampleRate * kFrameDurationMs) / 1000; // 1920
+    static constexpr int kMaxFrameSamples = 2880; // Up to 60 ms @ 48 kHz for decoder safety
     static constexpr int kMaxPacketBytes = 1275;
-    static constexpr int kMinBitrateBps = 16000;
-    static constexpr int kDefaultBitrateBps = 20000;
-    static constexpr int kMaxBitrateBps = 28000;
+    static constexpr int kMinBitrateBps = 9000;
+    static constexpr int kDefaultBitrateBps = 12000;
+    static constexpr int kMaxBitrateBps = 16000;
 
     OpusCodec();
     ~OpusCodec();
@@ -37,12 +38,12 @@ public:
     void destroy();
 
     /**
-     * Dynamically tunes bitrate (16–32 kbps) and expected packet loss % based on live network stats.
+     * Dynamically tunes bitrate (9–16 kbps) and expected packet loss % based on live network stats.
      */
     void updateNetworkConditions(int packetLossPercent, bool isRelay);
 
     /**
-     * Encodes 960 PCM16 samples into [outPacket].
+     * Encodes 1920 PCM16 samples (40 ms) into [outPacket].
      * Returns encoded byte count (> 0), 1-2 for DTX comfort/silence frames, or < 0 on error.
      */
     int encode(const int16_t* pcm, int frameSamples, uint8_t* outPacket, int maxOutBytes);

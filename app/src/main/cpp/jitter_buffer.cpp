@@ -45,7 +45,7 @@ size_t JitterBuffer::bufferedCountLocked() const noexcept {
 }
 
 void JitterBuffer::adaptTargetLocked() noexcept {
-    // Target delay = clamp(ceil((jitter_ms * 1.8 + 10) / 20), 2, 8) -> 40ms..160ms
+    // Target delay = clamp(ceil((jitter_ms * 1.8 + 10) / 40), 2, 6) -> 80ms..240ms
     const double jitterMs = jitterUs_ / 1000.0;
     size_t desired = static_cast<size_t>(std::ceil((jitterMs * 1.8 + 10.0) / static_cast<double>(kFrameMs)));
     desired = std::clamp(desired, kMinTargetFrames, kMaxTargetFrames);
@@ -53,8 +53,8 @@ void JitterBuffer::adaptTargetLocked() noexcept {
     if (desired > targetFrames_) {
         targetFrames_ = desired;
         consecutiveGood_ = 0;
-    } else if (desired < targetFrames_ && consecutiveGood_ >= 50) {
-        // Step down target delay after ~1.0s of clean frames
+    } else if (desired < targetFrames_ && consecutiveGood_ >= 25) {
+        // Step down target delay after 25 consecutive clean frames (~1.0s)
         --targetFrames_;
         consecutiveGood_ = 0;
     }
@@ -145,10 +145,10 @@ JitterBuffer::PopResult JitterBuffer::pop(uint8_t* outPayload, size_t maxOutByte
         }
     }
 
-    // Drift & burst control: if buffered packets exceed target + 4 (e.g. TCP/WS burst),
+    // Drift & burst control: if buffered packets exceed target + 3 (e.g. TCP/WS burst),
     // advance playout cursor so latency never snowballs while tolerating normal Wi-Fi bursts
     size_t buffered = bufferedCountLocked();
-    while (buffered > targetFrames_ + 4) {
+    while (buffered > targetFrames_ + 3) {
         Slot& dropSlot = slots_[nextPlaySeq_ & (kSlotCount - 1)];
         if (dropSlot.occupied && dropSlot.seq == nextPlaySeq_) {
             dropSlot.occupied = false;
@@ -170,8 +170,8 @@ JitterBuffer::PopResult JitterBuffer::pop(uint8_t* outPayload, size_t maxOutByte
         ++consecutiveGood_;
         adaptTargetLocked();
 
-        // Refresh rolling loss % every 50 frames (~1 sec)
-        if (windowReceived_ + windowLost_ >= 50) {
+        // Refresh rolling loss % every 25 frames (~1 sec)
+        if (windowReceived_ + windowLost_ >= 25) {
             const float instLoss = (100.0f * static_cast<float>(windowLost_)) /
                                    static_cast<float>(windowReceived_ + windowLost_);
             smoothedLossPct_ = 0.6f * smoothedLossPct_ + 0.4f * instLoss;
@@ -201,9 +201,9 @@ JitterBuffer::PopResult JitterBuffer::pop(uint8_t* outPayload, size_t maxOutByte
         return PopResult::USE_FEC;
     }
 
-    // No lookahead packet: use Opus PLC for up to 4 frames (80 ms), then re-enter buffering / silence
+    // No lookahead packet: use Opus PLC for up to 3 frames (120 ms), then re-enter buffering / silence
     const bool empty = (bufferedCountLocked() == 0);
-    if (empty && consecutiveLost_ >= 4) {
+    if (empty && consecutiveLost_ >= 3) {
         playoutStarted_ = false;
         consecutiveLost_ = 0;
         consecutiveGood_ = 0;
@@ -221,7 +221,7 @@ JitterBuffer::PopResult JitterBuffer::pop(uint8_t* outPayload, size_t maxOutByte
         }
     }
 
-    if (consecutiveLost_ <= 4) {
+    if (consecutiveLost_ <= 3) {
         return PopResult::USE_PLC;
     }
     return PopResult::SILENCE;

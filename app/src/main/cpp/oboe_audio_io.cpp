@@ -1,4 +1,5 @@
 #include "oboe_audio_io.h"
+#include "opus_codec.h"
 
 #include <android/log.h>
 #include <algorithm>
@@ -342,8 +343,8 @@ oboe::DataCallbackResult OboeAudioIO::InputCallback::onAudioReady(
         }
     }
 
-    // Wake capture worker immediately when at least one 20 ms (960-sample) frame is ready
-    if (owner_->captureRing_.availableRead() >= 960) {
+    // Wake capture worker immediately when at least one 40 ms (1920-sample) frame is ready
+    if (owner_->captureRing_.availableRead() >= static_cast<size_t>(OpusCodec::kFrameSamples)) {
         signalFutex(owner_->captureWakeSeq_, owner_->captureWaiters_);
     }
 
@@ -430,9 +431,9 @@ oboe::DataCallbackResult OboeAudioIO::OutputCallback::onAudioReady(
         }
     }
 
-    // Wake playback decoder whenever playbackRing drops below target cushion (>= 1920 samples)
+    // Wake playback decoder whenever playbackRing drops below target cushion (>= 3840 samples / 80 ms)
     const size_t wakeThreshold = std::max<size_t>(
-        1920,
+        static_cast<size_t>(OpusCodec::kFrameSamples * 2),
         static_cast<size_t>(owner_->outputFramesPerBurst_.load(std::memory_order_relaxed)) * 2
     );
     if (owner_->playbackRing_.availableRead() < wakeThreshold) {

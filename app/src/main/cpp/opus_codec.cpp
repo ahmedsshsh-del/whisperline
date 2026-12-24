@@ -32,7 +32,7 @@ bool OpusCodec::init(bool inbandFec) {
     opus_encoder_ctl(encoder_, OPUS_SET_VBR_CONSTRAINT(1));
     opus_encoder_ctl(encoder_, OPUS_SET_COMPLEXITY(5));
     opus_encoder_ctl(encoder_, OPUS_SET_SIGNAL(OPUS_SIGNAL_VOICE));
-    opus_encoder_ctl(encoder_, OPUS_SET_BANDWIDTH(OPUS_BANDWIDTH_SUPERWIDEBAND));
+    opus_encoder_ctl(encoder_, OPUS_SET_BANDWIDTH(OPUS_BANDWIDTH_WIDEBAND));
     opus_encoder_ctl(encoder_, OPUS_SET_DTX(1));
     opus_encoder_ctl(encoder_, OPUS_SET_INBAND_FEC(inbandFec ? 1 : 0));
     opus_encoder_ctl(encoder_, OPUS_SET_PACKET_LOSS_PERC(inbandFec ? 5 : 0));
@@ -58,18 +58,18 @@ void OpusCodec::updateNetworkConditions(int packetLossPercent, bool isRelay) {
     if (encoder_ == nullptr) return;
 
     const int clampedLoss = std::clamp(packetLossPercent, 0, 50);
-    // Adaptive bitrate between 16 kbps (lossy/relay) and 32 kbps (clean direct link)
+    // Adaptive bitrate between 9 kbps (lossy/relay) and 16 kbps (clean direct link)
     int targetBps;
     if (isRelay) {
-        targetBps = (clampedLoss >= 5) ? 16000 : 20000;
+        targetBps = (clampedLoss >= 5) ? kMinBitrateBps : kDefaultBitrateBps; // 9 kbps : 12 kbps
     } else if (clampedLoss >= 10) {
-        targetBps = 16000;
+        targetBps = kMinBitrateBps; // 9 kbps
     } else if (clampedLoss >= 4) {
-        targetBps = 22000;
+        targetBps = kDefaultBitrateBps; // 12 kbps
     } else if (clampedLoss >= 1) {
-        targetBps = 26000;
+        targetBps = 14000;
     } else {
-        targetBps = kMaxBitrateBps; // 32 kbps crystal-clear voice on clean link
+        targetBps = kMaxBitrateBps; // 16 kbps wideband HD voice on clean direct link
     }
 
     if (targetBps != currentBitrateBps_.load(std::memory_order_relaxed)) {

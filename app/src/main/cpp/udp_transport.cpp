@@ -1,6 +1,7 @@
 #include "udp_transport.h"
 
 #include "chacha20_poly1305.h"
+#include "opus_codec.h"
 
 #include <android/log.h>
 #include <arpa/inet.h>
@@ -460,7 +461,7 @@ bool UdpTransport::sendAudioFrame(const uint8_t* opusData, size_t opusLen, bool 
 
     const uint64_t seq64 = txSeq_.fetch_add(1, std::memory_order_relaxed);
     const uint64_t mediaSeq = audioMediaSeq_.fetch_add(1, std::memory_order_relaxed);
-    const uint32_t ts = txTimestamp_.fetch_add(960, std::memory_order_relaxed);
+    const uint32_t ts = txTimestamp_.fetch_add(OpusCodec::kFrameSamples, std::memory_order_relaxed);
 
     MediaHeader mh;
     mh.seq = static_cast<uint16_t>(mediaSeq & 0xFFFFu);

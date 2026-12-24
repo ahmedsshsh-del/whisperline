@@ -7,7 +7,7 @@
 namespace whisperline {
 
 /**
- * Adaptive Jitter Buffer (40 ms minimum up to 160 ms maximum, 20 ms Opus frames).
+ * Adaptive Jitter Buffer (80 ms minimum up to 240 ms maximum, 40 ms Opus frames).
  * Zero per-packet heap allocation (fixed slot table).
  * Reorders out-of-order packets, computes RFC 3550 interarrival jitter and packet loss %,
  * drives Opus in-band FEC / PLC on missing packets, and smoothly accelerates/decelerates
@@ -15,10 +15,10 @@ namespace whisperline {
  */
 class JitterBuffer {
 public:
-    static constexpr size_t kFrameMs = 20;
-    static constexpr size_t kMinTargetFrames = 2;  // 40 ms floor (enables In-Band FEC & absorbs bursts)
-    static constexpr size_t kMaxTargetFrames = 8;  // 160 ms max cap
-    static constexpr size_t kSlotCount = 32;       // Power of 2, 640 ms span
+    static constexpr size_t kFrameMs = 40;
+    static constexpr size_t kMinTargetFrames = 2;  // 80 ms floor (enables In-Band FEC & absorbs bursts)
+    static constexpr size_t kMaxTargetFrames = 6;  // 240 ms max cap
+    static constexpr size_t kSlotCount = 32;       // Power of 2, 1280 ms span
     static constexpr size_t kMaxPayloadBytes = 1275;
 
     enum class PopResult {
@@ -32,7 +32,7 @@ public:
     struct Stats {
         float jitterMs{0.0f};
         float packetLossPct{0.0f};
-        int targetDelayMs{40};
+        int targetDelayMs{80};
         uint64_t packetsReceived{0};
         uint64_t packetsLost{0};
     };

@@ -72,23 +72,27 @@ void AudioDsp::processCaptureFrame(int16_t* pcm, size_t samples) noexcept {
     // 2. Software decimated NLMS AEC bypassed: rely on Android VoiceCommunication HAL AEC
     //    to avoid subtracting an unaligned 12 kHz aliased estimate from 48 kHz speech.
 
-    // 3. RNNoise neural noise suppression (48 kHz, run in 2 x 480-sample 10 ms halves per 20 ms frame)
+    // 3. RNNoise neural noise suppression (48 kHz, run in 4 x 480-sample 10 ms subframes per 40 ms frame)
     float vadProb = 1.0f;
     if (rnnoise_ != nullptr && nsEnabled_.load(std::memory_order_relaxed) && count >= kRnnoiseFrameSamples) {
-        float maxVad = 0.0f;
-        for (size_t offset = 0; offset + kRnnoiseFrameSamples <= count; offset += kRnnoiseFrameSamples) {
+        float vadSum = 0.0f;
+        size_t subframes = 0;
+        constexpr size_t kMaxSubframes = kFrameSamples / kRnnoiseFrameSamples;
+        for (size_t s = 0; s < kMaxSubframes; ++s) {
+            const size_t offset = s * kRnnoiseFrameSamples;
+            if (offset + kRnnoiseFrameSamples > count) break;
             for (size_t i = 0; i < kRnnoiseFrameSamples; ++i) {
                 rnnoiseScratch_[i] = floatBuf[offset + i] * 32768.0f;
             }
-            const float subVad = rnnoise_process_frame(rnnoise_, rnnoiseScratch_, rnnoiseScratch_);
-            if (subVad > maxVad) {
-                maxVad = subVad;
-            }
+            vadSum += rnnoise_process_frame(rnnoise_, rnnoiseScratch_, rnnoiseScratch_);
+            ++subframes;
             for (size_t i = 0; i < kRnnoiseFrameSamples; ++i) {
                 floatBuf[offset + i] = rnnoiseScratch_[i] * kInvInt16;
             }
         }
-        vadProb = maxVad;
+        if (subframes > 0) {
+            vadProb = vadSum / static_cast<float>(subframes);
+        }
     }
 
     // 4. Smooth AGC + soft limiter (only adapts gain up during speech to avoid pumping noise floor)

@@ -13,13 +13,13 @@ namespace whisperline {
  *  1. 80 Hz 1st-order high-pass filter (removes DC/handling rumble)
  *  2. Lightweight time-domain NLMS Acoustic Echo Canceler (AEC) with double-talk detection
  *     (supplements Android hardware VoiceCommunication AEC on speakerphone)
- *  3. RNNoise neural noise suppressor (processes two 480-sample / 10 ms subframes per 20 ms frame)
+ *  3. RNNoise neural noise suppressor (processes four 480-sample / 10 ms subframes per 40 ms frame)
  *  4. Smooth Automatic Gain Control (AGC) + soft-knee limiter
  */
 class AudioDsp {
 public:
     static constexpr int kSampleRate = 48000;
-    static constexpr size_t kFrameSamples = 960;       // 20 ms @ 48 kHz (2 x 480-sample RNNoise halves)
+    static constexpr size_t kFrameSamples = 1920;       // 40 ms @ 48 kHz (4 x 480-sample RNNoise subframes)
     static constexpr size_t kRnnoiseFrameSamples = 480; // 10 ms @ 48 kHz
 
     AudioDsp();
@@ -39,13 +39,13 @@ public:
     }
 
     /**
-     * Feeds a 20 ms far-end playback frame into the AEC reference history.
+     * Feeds a 40 ms far-end playback frame into the AEC reference history.
      * Called from the decode/playback worker thread (lock-free SPSC or single-slot atomic swap).
      */
     void feedPlaybackReference(const int16_t* pcm, size_t samples) noexcept;
 
     /**
-     * Processes a 20 ms (960-sample) near-end microphone frame in-place.
+     * Processes a 40 ms (1920-sample) near-end microphone frame in-place.
      * Called from the capture/encode worker thread.
      */
     void processCaptureFrame(int16_t* pcm, size_t samples) noexcept;
