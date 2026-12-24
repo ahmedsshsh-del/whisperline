@@ -42,6 +42,23 @@ public:
      */
     void restartIfDisconnected();
 
+    /**
+     * Event-driven wait for capture audio (woken immediately by InputCallback via futex).
+     * Never blocks longer than [timeoutMs].
+     */
+    void waitForCaptureData(int timeoutMs) noexcept;
+
+    /**
+     * Event-driven wait for playback ring space (woken immediately by OutputCallback via futex).
+     * Never blocks longer than [timeoutMs].
+     */
+    void waitForPlaybackSpace(int timeoutMs) noexcept;
+
+    /**
+     * Wakes any sleeping capture/playback worker threads (used during shutdown).
+     */
+    void wakeWorkers() noexcept;
+
     SpscRingBuffer<int16_t, kRingCapacity>& captureRing() noexcept { return captureRing_; }
     SpscRingBuffer<int16_t, kRingCapacity>& playbackRing() noexcept { return playbackRing_; }
 
@@ -115,6 +132,9 @@ private:
     void closeInputStreamLocked();
     void closeOutputStreamLocked();
 
+    static void signalFutex(std::atomic<uint32_t>& seq, std::atomic<uint32_t>& waiters) noexcept;
+    static void waitFutex(std::atomic<uint32_t>& seq, std::atomic<uint32_t>& waiters, int timeoutMs) noexcept;
+
     static constexpr size_t kMaxCallbackScratch = 4096;
 
     std::mutex streamMutex_;
@@ -128,6 +148,11 @@ private:
 
     SpscRingBuffer<int16_t, kRingCapacity> captureRing_;
     SpscRingBuffer<int16_t, kRingCapacity> playbackRing_;
+
+    alignas(64) std::atomic<uint32_t> captureWakeSeq_{0};
+    alignas(64) std::atomic<uint32_t> captureWaiters_{0};
+    alignas(64) std::atomic<uint32_t> playbackWakeSeq_{0};
+    alignas(64) std::atomic<uint32_t> playbackWaiters_{0};
 
     // Pre-allocated scratch buffers used strictly by their respective single audio callback thread
     int16_t inputResampleBuf_[kMaxCallbackScratch]{};

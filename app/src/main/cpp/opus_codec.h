@@ -20,8 +20,8 @@ class OpusCodec {
 public:
     static constexpr int kSampleRate = 48000;
     static constexpr int kChannels = 1;
-    static constexpr int kFrameDurationMs = 20;
-    static constexpr int kFrameSamples = (kSampleRate * kFrameDurationMs) / 1000; // 960
+    static constexpr int kFrameDurationMs = 10;
+    static constexpr int kFrameSamples = (kSampleRate * kFrameDurationMs) / 1000; // 480
     static constexpr int kMaxPacketBytes = 1275;
     static constexpr int kMinBitrateBps = 16000;
     static constexpr int kDefaultBitrateBps = 24000;

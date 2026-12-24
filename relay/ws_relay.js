@@ -115,8 +115,8 @@ wss.on("connection", (ws, req) => {
           if (peerWs.bufferedAmount > 262144) {
             cleanupSocket(peerWs);
             peerWs.terminate();
-          } else if (isAudioFrame && peerWs.bufferedAmount > 4096) {
-            // Drop audio frame to prevent multi-second lag buildup on slow mobile data.
+          } else if (isAudioFrame && peerWs.bufferedAmount > 1536) {
+            // Drop stale audio frame to prevent lag buildup on slow mobile data.
           } else if (peerWs.bufferedAmount > 65536) {
             // Drop frame under backpressure.
           } else {

@@ -137,20 +137,16 @@ void AudioDsp::processCaptureFrame(int16_t* pcm, size_t samples) noexcept {
         refReadIdx_.store(r + count, std::memory_order_release);
     }
 
-    // 3. RNNoise neural noise suppression (48 kHz, 2 x 480-sample subframes)
+    // 3. RNNoise neural noise suppression (48 kHz, exact 1 x 480-sample 10 ms frame)
     float vadProb = 1.0f;
-    if (rnnoise_ != nullptr && nsEnabled_.load(std::memory_order_relaxed) && count == kFrameSamples) {
-        float vadSum = 0.0f;
-        for (size_t offset = 0; offset < kFrameSamples; offset += kRnnoiseFrameSamples) {
-            for (size_t i = 0; i < kRnnoiseFrameSamples; ++i) {
-                rnnoiseScratch_[i] = floatBuf[offset + i] * 32768.0f;
-            }
-            vadSum += rnnoise_process_frame(rnnoise_, rnnoiseScratch_, rnnoiseScratch_);
-            for (size_t i = 0; i < kRnnoiseFrameSamples; ++i) {
-                floatBuf[offset + i] = rnnoiseScratch_[i] * kInvInt16;
-            }
+    if (rnnoise_ != nullptr && nsEnabled_.load(std::memory_order_relaxed) && count == kRnnoiseFrameSamples) {
+        for (size_t i = 0; i < kRnnoiseFrameSamples; ++i) {
+            rnnoiseScratch_[i] = floatBuf[i] * 32768.0f;
         }
-        vadProb = vadSum * 0.5f;
+        vadProb = rnnoise_process_frame(rnnoise_, rnnoiseScratch_, rnnoiseScratch_);
+        for (size_t i = 0; i < kRnnoiseFrameSamples; ++i) {
+            floatBuf[i] = rnnoiseScratch_[i] * kInvInt16;
+        }
     }
 
     // 4. Smooth AGC + soft limiter (only adapts gain up during speech to avoid pumping noise floor)

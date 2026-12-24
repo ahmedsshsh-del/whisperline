@@ -4,6 +4,10 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <ctime>
+#include <linux/futex.h>
+#include <sys/syscall.h>
+#include <unistd.h>
 
 namespace whisperline {
 
@@ -19,6 +23,38 @@ OboeAudioIO::OboeAudioIO()
 
 OboeAudioIO::~OboeAudioIO() {
     stop();
+}
+
+void OboeAudioIO::signalFutex(std::atomic<uint32_t>& seq, std::atomic<uint32_t>& waiters) noexcept {
+    seq.fetch_add(1, std::memory_order_release);
+    if (waiters.load(std::memory_order_acquire) > 0) {
+        syscall(SYS_futex, reinterpret_cast<uint32_t*>(&seq), FUTEX_WAKE_PRIVATE, 1, nullptr, nullptr, 0);
+    }
+}
+
+void OboeAudioIO::waitFutex(std::atomic<uint32_t>& seq, std::atomic<uint32_t>& waiters, int timeoutMs) noexcept {
+    const uint32_t observed = seq.load(std::memory_order_acquire);
+    struct timespec ts{};
+    ts.tv_sec = timeoutMs / 1000;
+    ts.tv_nsec = (timeoutMs % 1000) * 1000000L;
+    waiters.fetch_add(1, std::memory_order_acq_rel);
+    syscall(SYS_futex, reinterpret_cast<uint32_t*>(&seq), FUTEX_WAIT_PRIVATE, observed, &ts, nullptr, 0);
+    waiters.fetch_sub(1, std::memory_order_acq_rel);
+}
+
+void OboeAudioIO::waitForCaptureData(int timeoutMs) noexcept {
+    waitFutex(captureWakeSeq_, captureWaiters_, timeoutMs);
+}
+
+void OboeAudioIO::waitForPlaybackSpace(int timeoutMs) noexcept {
+    waitFutex(playbackWakeSeq_, playbackWaiters_, timeoutMs);
+}
+
+void OboeAudioIO::wakeWorkers() noexcept {
+    captureWakeSeq_.fetch_add(1, std::memory_order_release);
+    playbackWakeSeq_.fetch_add(1, std::memory_order_release);
+    syscall(SYS_futex, reinterpret_cast<uint32_t*>(&captureWakeSeq_), FUTEX_WAKE_PRIVATE, INT32_MAX, nullptr, nullptr, 0);
+    syscall(SYS_futex, reinterpret_cast<uint32_t*>(&playbackWakeSeq_), FUTEX_WAKE_PRIVATE, INT32_MAX, nullptr, nullptr, 0);
 }
 
 bool OboeAudioIO::start() {
@@ -68,22 +104,25 @@ bool OboeAudioIO::start() {
     }
 
     const bool lowLat =
-        (outputStream_->getPerformanceMode() == oboe::PerformanceMode::LowLatency) ||
+        (outputStream_->getPerformanceMode() == oboe::PerformanceMode::LowLatency) &&
         (inputStream_->getPerformanceMode() == oboe::PerformanceMode::LowLatency);
     lowLatencyActive_.store(lowLat, std::memory_order_relaxed);
 
     __android_log_print(
         ANDROID_LOG_INFO,
         kTag,
-        "Oboe started: in=%dHz (api=%d, share=%d, perf=%d) out=%dHz (api=%d, share=%d, perf=%d)",
+        "Oboe started: in=%dHz (api=%d, share=%d, perf=%d, burst=%d) out=%dHz (api=%d, share=%d, perf=%d, burst=%d, buf=%d)",
         inputStream_->getSampleRate(),
         static_cast<int>(inputStream_->getAudioApi()),
         static_cast<int>(inputStream_->getSharingMode()),
         static_cast<int>(inputStream_->getPerformanceMode()),
+        inputStream_->getFramesPerBurst(),
         outputStream_->getSampleRate(),
         static_cast<int>(outputStream_->getAudioApi()),
         static_cast<int>(outputStream_->getSharingMode()),
-        static_cast<int>(outputStream_->getPerformanceMode())
+        static_cast<int>(outputStream_->getPerformanceMode()),
+        outputStream_->getFramesPerBurst(),
+        outputStream_->getBufferSizeInFrames()
     );
     return true;
 }
@@ -93,6 +132,7 @@ void OboeAudioIO::stop() {
     running_.store(false, std::memory_order_release);
     inputNeedsRestart_.store(false, std::memory_order_relaxed);
     outputNeedsRestart_.store(false, std::memory_order_relaxed);
+    wakeWorkers();
     closeInputStreamLocked();
     closeOutputStreamLocked();
     captureRing_.reset();
@@ -125,7 +165,7 @@ void OboeAudioIO::restartIfDisconnected() {
 }
 
 bool OboeAudioIO::openInputStreamLocked() {
-    auto tryOpen = [&](oboe::SharingMode sharingMode, oboe::PerformanceMode perfMode) -> oboe::Result {
+    auto tryOpen = [&](oboe::InputPreset preset, oboe::SharingMode sharingMode, oboe::PerformanceMode perfMode) -> oboe::Result {
         oboe::AudioStreamBuilder builder;
         builder.setDirection(oboe::Direction::Input)
             ->setPerformanceMode(perfMode)
@@ -133,7 +173,7 @@ bool OboeAudioIO::openInputStreamLocked() {
             ->setFormat(oboe::AudioFormat::I16)
             ->setChannelCount(oboe::ChannelCount::Mono)
             ->setSampleRate(kTargetSampleRate)
-            ->setInputPreset(oboe::InputPreset::VoiceCommunication)
+            ->setInputPreset(preset)
             ->setUsage(oboe::Usage::VoiceCommunication)
             ->setContentType(oboe::ContentType::Speech)
             ->setDataCallback(&inputCallback_)
@@ -141,12 +181,48 @@ bool OboeAudioIO::openInputStreamLocked() {
         return builder.openStream(inputStream_);
     };
 
-    oboe::Result res = tryOpen(oboe::SharingMode::Exclusive, oboe::PerformanceMode::LowLatency);
-    if (res != oboe::Result::OK) {
-        res = tryOpen(oboe::SharingMode::Shared, oboe::PerformanceMode::LowLatency);
+    // Try VoiceCommunication first; if Android HAL downgrades PerformanceMode away from
+    // LowLatency (common on OEM voice-DSP paths adding 60-120ms), probe VoiceRecognition /
+    // Unprocessed so we get true hardware AAudio fast-track (native RNNoise + AEC handle DSP).
+    const oboe::InputPreset presets[] = {
+        oboe::InputPreset::VoiceCommunication,
+        oboe::InputPreset::VoiceRecognition,
+        oboe::InputPreset::Unprocessed
+    };
+
+    for (oboe::InputPreset preset : presets) {
+        oboe::Result res = tryOpen(preset, oboe::SharingMode::Exclusive, oboe::PerformanceMode::LowLatency);
+        if (res != oboe::Result::OK) {
+            res = tryOpen(preset, oboe::SharingMode::Shared, oboe::PerformanceMode::LowLatency);
+        }
+        if (res == oboe::Result::OK && inputStream_) {
+            if (inputStream_->getPerformanceMode() == oboe::PerformanceMode::LowLatency) {
+                inputSampleRate_.store(inputStream_->getSampleRate(), std::memory_order_relaxed);
+                return true;
+            }
+            // Got a non-low-latency stream; close and try next preset for fast-track
+            __android_log_print(
+                ANDROID_LOG_WARN,
+                kTag,
+                "InputPreset %d downgraded from LowLatency; probing fast-track preset",
+                static_cast<int>(preset)
+            );
+            closeInputStreamLocked();
+        }
     }
+
+    // Fallback: accept VoiceCommunication with whatever performance mode the device supports
+    oboe::Result res = tryOpen(
+        oboe::InputPreset::VoiceCommunication,
+        oboe::SharingMode::Shared,
+        oboe::PerformanceMode::LowLatency
+    );
     if (res != oboe::Result::OK) {
-        res = tryOpen(oboe::SharingMode::Shared, oboe::PerformanceMode::None);
+        res = tryOpen(
+            oboe::InputPreset::VoiceCommunication,
+            oboe::SharingMode::Shared,
+            oboe::PerformanceMode::None
+        );
     }
     if (res != oboe::Result::OK || !inputStream_) {
         __android_log_print(ANDROID_LOG_ERROR, kTag, "openInputStream failed: %s", oboe::convertToText(res));
@@ -185,10 +261,11 @@ bool OboeAudioIO::openOutputStreamLocked() {
         return false;
     }
 
-    // Tune output buffer to 2x framesPerBurst for lowest glitch-free latency
+    // Keep output HAL buffer tight (~1-2 bursts, capped around 10 ms / 480 frames)
     const int32_t burst = outputStream_->getFramesPerBurst();
     if (burst > 0) {
-        outputStream_->setBufferSizeInFrames(burst * 2);
+        const int32_t targetBuf = (burst * 2 <= 480) ? (burst * 2) : burst;
+        outputStream_->setBufferSizeInFrames(targetBuf);
     }
 
     outputSampleRate_.store(outputStream_->getSampleRate(), std::memory_order_relaxed);
@@ -275,6 +352,11 @@ oboe::DataCallbackResult OboeAudioIO::InputCallback::onAudioReady(
         }
     }
 
+    // Wake capture worker immediately when at least one 10 ms (480-sample) frame is ready
+    if (owner_->captureRing_.availableRead() >= 480) {
+        signalFutex(owner_->captureWakeSeq_, owner_->captureWaiters_);
+    }
+
     return oboe::DataCallbackResult::Continue;
 }
 
@@ -310,6 +392,7 @@ oboe::DataCallbackResult OboeAudioIO::OutputCallback::onAudioReady(
         if (got == 0) {
             std::memset(dst, 0, static_cast<size_t>(numFrames) * sizeof(int16_t));
             owner_->playbackUnderruns_.fetch_add(1, std::memory_order_relaxed);
+            signalFutex(owner_->playbackWakeSeq_, owner_->playbackWaiters_);
             return oboe::DataCallbackResult::Continue;
         }
 
@@ -327,6 +410,11 @@ oboe::DataCallbackResult OboeAudioIO::OutputCallback::onAudioReady(
             }
             pos += step;
         }
+    }
+
+    // Wake playback decoder immediately when playbackRing drops below 1 frame (480 samples)
+    if (owner_->playbackRing_.availableRead() < 480) {
+        signalFutex(owner_->playbackWakeSeq_, owner_->playbackWaiters_);
     }
 
     return oboe::DataCallbackResult::Continue;

@@ -285,7 +285,7 @@ bool UdpTransport::sendAudioFrame(const uint8_t* opusData, size_t opusLen, bool 
     }
 
     const uint64_t seq64 = txSeq_.fetch_add(1, std::memory_order_relaxed);
-    const uint32_t ts = txTimestamp_.fetch_add(960, std::memory_order_relaxed);
+    const uint32_t ts = txTimestamp_.fetch_add(480, std::memory_order_relaxed);
 
     MediaHeader mh;
     mh.seq = static_cast<uint16_t>(seq64 & 0xFFFFu);

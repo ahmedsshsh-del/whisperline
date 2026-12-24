@@ -2086,7 +2086,7 @@ class P2PCallTransport(
         private const val WS_RECONNECT_MAX_DELAY_MS = 60_000L
         private const val WS_PROBE_TIMEOUT_MS = 5_000L
         private const val WS_CONNECT_WAIT_MS = 15_000L
-        private const val WS_MAX_AUDIO_QUEUE_BYTES = 3072L
+        private const val WS_MAX_AUDIO_QUEUE_BYTES = 1024L
         private val WS_RELAY_SENTINEL_ADDR = InetSocketAddress("127.0.0.1", 0)
         private val AAD_HELLO = "WL_HELLO".toByteArray(Charsets.UTF_8)
         private val AAD_HELLO_ACK = "WL_HELLO_ACK".toByteArray(Charsets.UTF_8)

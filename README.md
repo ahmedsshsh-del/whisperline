@@ -11,9 +11,9 @@ No accounts, no phone numbers, and no central signaling servers required — pai
 - **Native C++ VoIP Audio Engine (`libwhisperline_voice.so`)**
   - **Google Oboe** full-duplex low-latency audio I/O (`AAudio` on Android 8.1+ with `OpenSL ES` fallback), `SharingMode::Exclusive` (auto-fallback to `Shared`), `VoiceCommunication` usage & input preset, 48 kHz mono PCM16.
   - **Zero-GC, Lock-Free Audio Path**: Lock-free SPSC ring buffers decouple the real-time Oboe audio callbacks from worker threads — zero heap allocations, zero mutex locks, and zero JNI calls on the audio thread.
-  - **Native `libopus` (v1.5.2)**: `OPUS_APPLICATION_VOIP`, 48 kHz mono, 20 ms frames (960 samples), in-band FEC, DTX, Packet Loss Concealment (PLC), and adaptive 16–32 kbps bitrate tuning.
+  - **Native `libopus` (v1.5.2)**: `OPUS_APPLICATION_VOIP`, 48 kHz mono, 10 ms frames (480 samples, 1:1 with RNNoise), in-band FEC, DTX, Packet Loss Concealment (PLC), and adaptive 16–32 kbps bitrate tuning.
   - **Native 48 kHz Voice DSP**: 80 Hz high-pass filter, NLMS acoustic echo canceler (AEC), **RNNoise** neural noise suppression (toggleable live in-call), and smooth AGC with soft-knee limiting.
-  - **Non-Blocking `poll()` UDP Transport & Adaptive Jitter Buffer**: Dedicated high-priority native UDP thread adopting the NAT-punched socket FD, 12-byte RTP-style media header, 40–160 ms adaptive jitter buffer, periodic NAT keepalives, and live RTT measurement.
+  - **Non-Blocking `poll()` UDP Transport & Adaptive Jitter Buffer**: Dedicated high-priority native UDP thread adopting the NAT-punched socket FD, 12-byte RTP-style media header, 10–80 ms adaptive jitter buffer with burst trimming, lock-free futex worker wakeups, periodic NAT keepalives, and live RTT measurement.
 - **End-to-End Encryption (E2EE)**
   - **Ed25519** long-term device identity keys and **X25519** ephemeral Diffie-Hellman per-call key exchange (forward secrecy).
   - **ChaCha20-Poly1305 AEAD** (RFC 8439) encryption for all control messages and voice frames (implemented in native C++ on the media hot path).

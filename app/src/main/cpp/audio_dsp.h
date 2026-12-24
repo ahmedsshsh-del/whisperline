@@ -19,7 +19,7 @@ namespace whisperline {
 class AudioDsp {
 public:
     static constexpr int kSampleRate = 48000;
-    static constexpr size_t kFrameSamples = 960;      // 20 ms @ 48 kHz
+    static constexpr size_t kFrameSamples = 480;       // 10 ms @ 48 kHz (exact 1:1 with RNNoise)
     static constexpr size_t kRnnoiseFrameSamples = 480; // 10 ms @ 48 kHz
 
     AudioDsp();
