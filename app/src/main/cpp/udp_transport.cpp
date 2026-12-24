@@ -694,6 +694,7 @@ void UdpTransport::handleMediaPayload(
         const size_t bodyLen = payloadLen - MediaHeader::kSize;
 
         if ((mh.flags & MediaHeader::kFlagPing) != 0) {
+            rxPackets_.fetch_add(1, std::memory_order_relaxed);
             // Echo timestamp back immediately as PONG for RTT measurement
             if (bodyLen >= 8) {
                 sendControlMediaFrame(MediaHeader::kFlagPong, body, 8);
@@ -701,6 +702,7 @@ void UdpTransport::handleMediaPayload(
             return;
         }
         if ((mh.flags & MediaHeader::kFlagPong) != 0) {
+            rxPackets_.fetch_add(1, std::memory_order_relaxed);
             if (bodyLen >= 8) {
                 const int64_t sentUs = static_cast<int64_t>(readBe64(body));
                 const int64_t rttUs = nowUs - sentUs;
@@ -714,6 +716,7 @@ void UdpTransport::handleMediaPayload(
             return;
         }
         if ((mh.flags & MediaHeader::kFlagKeepalive) != 0) {
+            rxPackets_.fetch_add(1, std::memory_order_relaxed);
             return;
         }
         if ((mh.flags & MediaHeader::kFlagAudio) != 0 && bodyLen > 0 && onAudio_) {

@@ -2094,6 +2094,7 @@ class P2PCallTransport(
         keepaliveJob?.cancel()
         keepaliveJob = scope.launch {
             var elapsedSinceKeepaliveMs = 0L
+            var lastRecoveryAttemptMs = 0L
             while (isActive) {
                 delay(RING_RETRY_INTERVAL_MS)
                 val current = _state.value
@@ -2102,13 +2103,33 @@ class P2PCallTransport(
                 }
                 val now = System.currentTimeMillis()
                 val lastActivity = lastPeerActivityMs.get()
-                if (current == CallConnectionState.CONNECTED &&
-                    lastActivity > 0L &&
-                    now - lastActivity > PEER_INACTIVITY_TIMEOUT_MS
-                ) {
-                    Log.w(TAG, "startKeepaliveLoop: peer inactive for ${now - lastActivity}ms in CONNECTED; ending call")
-                    endCallInternal("Connection lost")
-                    break
+                if (current == CallConnectionState.CONNECTED && lastActivity > 0L) {
+                    val inactiveMs = now - lastActivity
+                    if (inactiveMs > PEER_INACTIVITY_TIMEOUT_MS) {
+                        Log.w(
+                            TAG,
+                            "startKeepaliveLoop: peer inactive for ${inactiveMs}ms in CONNECTED " +
+                                "(usingRelay=${_isUsingRelay.value}, relayConnected=${_relayConnected.value}, " +
+                                "lastWsAgeMs=${now - lastWsActivityMs.get()}, activePeer=$activePeerAddress); ending call"
+                        )
+                        endCallInternal("Connection lost")
+                        break
+                    }
+                    if (inactiveMs in 6_000L until PEER_INACTIVITY_TIMEOUT_MS &&
+                        now - lastRecoveryAttemptMs >= 4_000L
+                    ) {
+                        lastRecoveryAttemptMs = now
+                        if (!_isUsingRelay.value && hasRelayConfigured()) {
+                            Log.w(TAG, "startKeepaliveLoop: direct UDP inactive for ${inactiveMs}ms; falling back to relay")
+                            setUsingRelay(true, "direct UDP stalled")
+                            verifyOrReconnectRelay()
+                            sendControl(CTRL_KEEPALIVE)
+                        } else if (_isUsingRelay.value) {
+                            Log.w(TAG, "startKeepaliveLoop: relay peer inactive for ${inactiveMs}ms; probing/re-registering relay")
+                            verifyOrReconnectRelay()
+                            sendControl(CTRL_KEEPALIVE)
+                        }
+                    }
                 }
                 if ((current == CallConnectionState.RINGING_OUT || current == CallConnectionState.RINGING_IN) &&
                     lastActivity > 0L &&
@@ -2274,7 +2295,7 @@ class P2PCallTransport(
         private const val HANDSHAKE_TIMEOUT_MS = 8_000L
         private const val KEEPALIVE_INTERVAL_MS = 5_000L
         private const val RING_RETRY_INTERVAL_MS = 1_000L
-        private const val PEER_INACTIVITY_TIMEOUT_MS = 20_000L
+        private const val PEER_INACTIVITY_TIMEOUT_MS = 30_000L
         private const val RING_INACTIVITY_TIMEOUT_MS = 45_000L
 
         private val PUNCH_TAG_SALT = "wl-punch-v1".toByteArray(Charsets.UTF_8)
