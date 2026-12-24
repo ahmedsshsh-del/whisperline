@@ -310,11 +310,21 @@ class CallForegroundService : Service() {
             }
             onRemoteEndpointChanged = { params ->
                 if (activeAudioStarted.get()) {
+                    val adoptedFd = if (!params.useWebSocketRelay && adoptedUdpActive.compareAndSet(false, true)) {
+                        val fd = transport.pauseUdpForNativeMedia()
+                        if (fd < 0) {
+                            adoptedUdpActive.set(false)
+                        }
+                        fd
+                    } else {
+                        -1
+                    }
                     voiceEngine.updateRemoteEndpoint(
                         remoteIp = params.remoteIp,
                         remotePort = params.remotePort,
                         udpRelayPrefix = params.udpRelayPrefix,
-                        useWebSocketRelay = params.useWebSocketRelay
+                        useWebSocketRelay = params.useWebSocketRelay,
+                        adoptedUdpFd = adoptedFd
                     )
                 }
             }

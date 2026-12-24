@@ -53,7 +53,8 @@ public:
         const std::string& remoteIp,
         int remotePort,
         const std::vector<uint8_t>& udpRelayPrefix,
-        bool useWebSocketRelay
+        bool useWebSocketRelay,
+        int adoptedUdpFd = -1
     );
     void setMuted(bool muted);
     void setNoiseSuppressionEnabled(bool enabled);

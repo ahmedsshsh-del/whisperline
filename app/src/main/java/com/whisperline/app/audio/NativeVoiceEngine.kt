@@ -208,17 +208,18 @@ class NativeVoiceEngine(
     }
 
     /**
-     * Updates the remote endpoint mid-call (e.g., NAT migration or seamless relay fallback).
+     * Updates the remote endpoint mid-call (e.g., NAT migration or seamless relay-to-direct P2P upgrade).
      */
     fun updateRemoteEndpoint(
         remoteIp: String,
         remotePort: Int,
         udpRelayPrefix: ByteArray? = null,
-        useWebSocketRelay: Boolean = false
+        useWebSocketRelay: Boolean = false,
+        adoptedUdpFd: Int = -1
     ) {
         val handle = nativeHandle.get()
         if (handle == 0L) return
-        nativeUpdateRemoteEndpoint(handle, remoteIp, remotePort, udpRelayPrefix, useWebSocketRelay)
+        nativeUpdateRemoteEndpoint(handle, remoteIp, remotePort, udpRelayPrefix, useWebSocketRelay, adoptedUdpFd)
     }
 
     /**
@@ -561,7 +562,8 @@ class NativeVoiceEngine(
         remoteIp: String,
         remotePort: Int,
         udpRelayPrefix: ByteArray?,
-        useWebSocketRelay: Boolean
+        useWebSocketRelay: Boolean,
+        adoptedUdpFd: Int
     )
     private external fun nativeSetMuted(handle: Long, muted: Boolean)
     private external fun nativeSetNoiseSuppressionEnabled(handle: Long, enabled: Boolean)

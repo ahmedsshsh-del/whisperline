@@ -8,6 +8,7 @@ No accounts, no phone numbers, and no central signaling servers required — pai
 
 ## Key Features
 
+- **Relay-assisted direct P2P upgrade** — calls ring instantly (~100 ms) over the WebSocket relay, peers exchange encrypted candidates, and audio switches mid-call to direct UDP when NAT allows (otherwise stays on relay).
 - **Native C++ VoIP Audio Engine (`libwhisperline_voice.so`)**
   - **Google Oboe** full-duplex low-latency audio I/O (`AAudio` on Android 8.1+ with `OpenSL ES` fallback), `SharingMode::Exclusive` (auto-fallback to `Shared`), `VoiceCommunication` usage & input preset, 48 kHz mono PCM16.
   - **Zero-GC, Lock-Free Audio Path**: Lock-free SPSC ring buffers decouple the real-time Oboe audio callbacks from worker threads — zero heap allocations, zero mutex locks, and zero JNI calls on the audio thread.

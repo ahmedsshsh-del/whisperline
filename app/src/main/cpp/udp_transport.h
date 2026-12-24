@@ -98,7 +98,8 @@ public:
         const std::string& remoteIp,
         int remotePort,
         const std::vector<uint8_t>& udpRelayPrefix,
-        bool useWebSocketRelay
+        bool useWebSocketRelay,
+        int adoptedUdpFd = -1
     );
 
     /**
@@ -134,7 +135,7 @@ private:
     static int64_t monotonicTimeUs() noexcept;
 
     std::atomic<bool> running_{false};
-    int sockFd_{-1};
+    std::atomic<int> sockFd_{-1};
     int wakePipe_[2]{-1, -1};
     std::thread rxThread_;
 

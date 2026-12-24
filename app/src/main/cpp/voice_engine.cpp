@@ -84,11 +84,12 @@ void VoiceEngine::updateRemoteEndpoint(
     const std::string& remoteIp,
     int remotePort,
     const std::vector<uint8_t>& udpRelayPrefix,
-    bool useWebSocketRelay
+    bool useWebSocketRelay,
+    int adoptedUdpFd
 ) {
     const bool usingRelay = useWebSocketRelay || !udpRelayPrefix.empty();
     isRelay_.store(usingRelay, std::memory_order_relaxed);
-    transport_.updateRemoteEndpoint(remoteIp, remotePort, udpRelayPrefix, useWebSocketRelay);
+    transport_.updateRemoteEndpoint(remoteIp, remotePort, udpRelayPrefix, useWebSocketRelay, adoptedUdpFd);
 }
 
 void VoiceEngine::setMuted(bool muted) {

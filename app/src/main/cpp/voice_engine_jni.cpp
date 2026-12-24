@@ -177,7 +177,8 @@ Java_com_whisperline_app_audio_NativeVoiceEngine_nativeUpdateRemoteEndpoint(
     jstring remoteIp,
     jint remotePort,
     jbyteArray udpRelayPrefix,
-    jboolean useWebSocketRelay
+    jboolean useWebSocketRelay,
+    jint adoptedUdpFd
 ) {
     auto* ctx = reinterpret_cast<JniEngineContext*>(handle);
     if (ctx == nullptr) return;
@@ -185,7 +186,8 @@ Java_com_whisperline_app_audio_NativeVoiceEngine_nativeUpdateRemoteEndpoint(
         jstringToString(env, remoteIp),
         static_cast<int>(remotePort),
         jbyteArrayToVector(env, udpRelayPrefix),
-        useWebSocketRelay == JNI_TRUE
+        useWebSocketRelay == JNI_TRUE,
+        static_cast<int>(adoptedUdpFd)
     );
 }
 

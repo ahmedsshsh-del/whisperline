@@ -147,6 +147,7 @@ class P2PCallTransport(
     private var keepaliveJob: Job? = null
     private var idlePinholeJob: Job? = null
     private var activeCallJob: Job? = null
+    private var directUpgradeJob: Job? = null
     private var lanListenerJob: Job? = null
     private var lanAnnouncerJob: Job? = null
     private var relayRegJob: Job? = null
@@ -829,13 +830,23 @@ class P2PCallTransport(
             prepareSession(peer, initiator = true)
             _state.value = CallConnectionState.DISCOVERING
 
-            val localEndpoint = latestLocalEndpoint ?: discoverLocalEndpoint()
+            val cachedEndpoint = latestLocalEndpoint
+            val fastRelayAvailable = manualPeerEndpoint == null && _relayConnected.value
+            val localEndpoint = if (fastRelayAvailable) {
+                cachedEndpoint
+            } else {
+                cachedEndpoint ?: discoverLocalEndpoint()
+            }
             ensureActive()
-            latestLocalEndpoint = localEndpoint
+            if (localEndpoint != null) {
+                latestLocalEndpoint = localEndpoint
+            }
             val secret = pairingSecret ?: return@withContext false
 
             ensureLanDiscoveryStarted(secret)
-            broadcastLanEndpoint(localEndpoint, secret)
+            if (localEndpoint != null) {
+                broadcastLanEndpoint(localEndpoint, secret)
+            }
             if (relayAddressString != null) {
                 sendRelayRegistration()
                 ensureRelayRegistrationLoop()
@@ -846,7 +857,7 @@ class P2PCallTransport(
                 scope.launch {
                     dhtClient.publishEndpoint(localEndpoint, peer, secret)
                 }
-            } else {
+            } else if (!fastRelayAvailable) {
                 Log.w(TAG, "startOutgoingCall: STUN failed, continuing with LAN/DHT lookup")
             }
 
@@ -859,20 +870,22 @@ class P2PCallTransport(
                 directReady = performHolePunch(peerRecord)
                 ensureActive()
             } else {
-                val lanPeerRecord = getFreshLanPeerEndpoint(localEndpoint?.localIp)
+                val lanPeerRecord = getFreshLanPeerEndpoint(localEndpoint?.localIp ?: StunClient.getLocalIpv4(context))
                 if (lanPeerRecord != null) {
                     Log.d(TAG, "startOutgoingCall: using fresh LAN endpoint ${lanPeerRecord.localIp}:${lanPeerRecord.localPort}")
                     peerRecord = lanPeerRecord
                     lastKnownPeerRecord = lanPeerRecord
                     _state.value = CallConnectionState.PUNCHING
                     directReady = if (hasRelayConfigured()) {
-                        withTimeoutOrNull(1_200L) { performHolePunch(lanPeerRecord) } == true
+                        withTimeoutOrNull(400L) { performHolePunch(lanPeerRecord) } == true
                     } else {
                         performHolePunch(lanPeerRecord)
                     }
                     ensureActive()
-                } else if (_relayConnected.value && localEndpoint?.isSymmetricNat == true) {
-                    Log.i(TAG, "startOutgoingCall: symmetric NAT with connected relay, skipping DHT/hole punch for immediate relay fallback")
+                } else if (fastRelayAvailable) {
+                    // Instant ~100 ms call setup over already-connected relay; direct P2P upgrade runs
+                    // automatically in the background once encrypted candidates are exchanged.
+                    Log.i(TAG, "startOutgoingCall: relay connected, starting instant relay ring + background direct P2P upgrade")
                 } else if (hasRelayConfigured()) {
                     val directResult = withTimeoutOrNull(1_500L) {
                         val fetched = fetchPeerEndpointWithRetry(peer, secret)
@@ -914,8 +927,8 @@ class P2PCallTransport(
             if (!directReady) {
                 val wsUrl = parseWebSocketUrl(relayAddressString)
                 if (wsUrl != null) {
-                    Log.i(TAG, "startOutgoingCall: direct P2P failed, falling back to WebSocket relay $wsUrl")
-                    setUsingRelay(true, "startOutgoingCall WS fallback")
+                    Log.i(TAG, "startOutgoingCall: starting via WebSocket relay $wsUrl")
+                    setUsingRelay(true, "startOutgoingCall WS relay")
                     activePeerAddress = WS_RELAY_SENTINEL_ADDR
                     ensureWebSocketConnected()
                     if (!_relayConnected.value) {
@@ -927,8 +940,8 @@ class P2PCallTransport(
                 } else {
                     val relayAddr = resolveRelayAddressIfNeeded()
                     if (relayAddr != null) {
-                        Log.i(TAG, "startOutgoingCall: direct P2P failed, falling back to UDP relay $relayAddr")
-                        setUsingRelay(true, "startOutgoingCall UDP fallback")
+                        Log.i(TAG, "startOutgoingCall: starting via UDP relay $relayAddr")
+                        setUsingRelay(true, "startOutgoingCall UDP relay")
                         activePeerAddress = relayAddr
                         sendRelayRegistration()
                         ensureRelayRegistrationLoop()
@@ -960,7 +973,10 @@ class P2PCallTransport(
             lastPeerActivityMs.set(System.currentTimeMillis())
             startKeepaliveLoop()
             sendControl(CTRL_RING)
-            Log.d(TAG, "startOutgoingCall: ringing out to $activePeerAddress")
+            if (_isUsingRelay.value) {
+                sendLocalCandidatesOverRelay()
+            }
+            Log.d(TAG, "startOutgoingCall: ringing out to $activePeerAddress (usingRelay=${_isUsingRelay.value})")
             true
         } catch (e: CancellationException) {
             Log.d(TAG, "startOutgoingCall: cancelled")
@@ -1035,6 +1051,9 @@ class P2PCallTransport(
         _state.value = CallConnectionState.CONNECTED
         lastPeerActivityMs.set(System.currentTimeMillis())
         sendControl(CTRL_ACCEPT)
+        if (_isUsingRelay.value) {
+            sendLocalCandidatesOverRelay()
+        }
         scope.launch {
             repeat(2) {
                 delay(200L)
@@ -1193,6 +1212,8 @@ class P2PCallTransport(
         keepaliveJob?.cancel()
         idlePinholeJob?.cancel()
         activeCallJob?.cancel()
+        directUpgradeJob?.cancel()
+        directUpgradeJob = null
 
         val secret = identityManager.derivePairingSecret(peer)
         val (ephPriv, ephPub) = CallCrypto.generateEphemeralKeyPair()
@@ -1630,6 +1651,9 @@ class P2PCallTransport(
         if (!rxTag.contentEquals(expectedTag)) return
 
         val currentState = _state.value
+        val isDirectSender = sender != WS_RELAY_SENTINEL_ADDR &&
+            (relaySocketAddr == null || sender != relaySocketAddr)
+
         if (currentState == CallConnectionState.IDLE ||
             currentState == CallConnectionState.DISCOVERING ||
             currentState == CallConnectionState.PUNCHING
@@ -1648,6 +1672,36 @@ class P2PCallTransport(
                 scope.launch {
                     router.send(punchPacket, sender)
                 }
+            }
+        } else if (isDirectSender && (
+                currentState == CallConnectionState.RINGING_IN ||
+                    currentState == CallConnectionState.RINGING_OUT ||
+                    currentState == CallConnectionState.CONNECTED
+                )
+        ) {
+            // Echo punch back so the remote peer also confirms the direct UDP path immediately
+            val now = System.currentTimeMillis()
+            val prev = lastPunchEchoMs.get()
+            if (now - prev >= PUNCH_INTERVAL_MS && lastPunchEchoMs.compareAndSet(prev, now)) {
+                val punchPacket = ByteArray(3 + expectedTag.size).apply {
+                    this[0] = WL_MAGIC_0
+                    this[1] = WL_MAGIC_1
+                    this[2] = PKT_PUNCH
+                    System.arraycopy(expectedTag, 0, this, 3, expectedTag.size)
+                }
+                scope.launch {
+                    router.send(punchPacket, sender)
+                    delay(40L)
+                    router.send(punchPacket, sender)
+                }
+            }
+
+            if (_isUsingRelay.value) {
+                Log.i(TAG, "handlePunch: direct UDP path verified with $sender during $currentState; upgrading off relay!")
+                directUpgradeJob?.cancel()
+                directUpgradeJob = null
+                activePeerAddress = sender
+                setUsingRelay(false, "relay-assisted direct P2P upgrade -> $sender")
             }
         }
         Log.d(TAG, "handlePunch: valid punch from $sender (state=$currentState)")
@@ -1820,6 +1874,9 @@ class P2PCallTransport(
                     _state.value = CallConnectionState.RINGING_IN
                     lastPeerActivityMs.set(System.currentTimeMillis())
                     startKeepaliveLoop()
+                    if (_isUsingRelay.value) {
+                        sendLocalCandidatesOverRelay()
+                    }
                     onIncomingRing?.invoke()
                 }
             }
@@ -1827,6 +1884,9 @@ class P2PCallTransport(
                 if (_state.value == CallConnectionState.RINGING_OUT) {
                     _state.value = CallConnectionState.CONNECTED
                     lastPeerActivityMs.set(System.currentTimeMillis())
+                    if (_isUsingRelay.value) {
+                        sendLocalCandidatesOverRelay()
+                    }
                     onCallAccepted?.invoke()
                 }
             }
@@ -1839,6 +1899,24 @@ class P2PCallTransport(
             }
             CTRL_KEEPALIVE -> {
                 // NAT keepalive acknowledged implicitly.
+            }
+            CTRL_CANDIDATES -> {
+                if (plaintext.size > 1) {
+                    val bencodeBytes = plaintext.copyOfRange(1, plaintext.size)
+                    val record = PeerEndpointRecord.fromBencodeBytes(bencodeBytes)
+                    if (record != null) {
+                        lastKnownPeerRecord = record
+                        val st = _state.value
+                        if (_isUsingRelay.value && (
+                                st == CallConnectionState.RINGING_IN ||
+                                    st == CallConnectionState.RINGING_OUT ||
+                                    st == CallConnectionState.CONNECTED
+                                )
+                        ) {
+                            startBackgroundDirectUpgrade(record)
+                        }
+                    }
+                }
             }
         }
     }
@@ -1876,19 +1954,119 @@ class P2PCallTransport(
         onAudioFrameReceived?.invoke(seq, opusFrame)
     }
 
-    private suspend fun sendControl(ctrlType: Byte) {
+    private suspend fun sendControl(ctrlType: Byte, payload: ByteArray = ByteArray(0)) {
         val keys = sessionKeys ?: return
         if (!_isUsingRelay.value && activePeerAddress == null) return
 
         val seq = txControlSeq.getAndIncrement()
         val header = buildSessionHeader(PKT_CONTROL, keys.sessionId, seq)
         val nonce = CallCrypto.buildNonce(PKT_CONTROL, seq)
-        val encrypted = CallCrypto.aeadEncrypt(keys.txKey, nonce, byteArrayOf(ctrlType), aad = header)
+        val plain = ByteArray(1 + payload.size).apply {
+            this[0] = ctrlType
+            if (payload.isNotEmpty()) {
+                System.arraycopy(payload, 0, this, 1, payload.size)
+            }
+        }
+        val encrypted = CallCrypto.aeadEncrypt(keys.txKey, nonce, plain, aad = header)
 
         val packet = ByteArray(header.size + encrypted.size)
         System.arraycopy(header, 0, packet, 0, header.size)
         System.arraycopy(encrypted, 0, packet, header.size, encrypted.size)
         sendPacketToPeer(packet)
+    }
+
+    /**
+     * Asynchronously discovers local LAN + STUN endpoints and sends them encrypted over the
+     * active relay so both peers can punch a Direct P2P UDP path in the background.
+     */
+    private fun sendLocalCandidatesOverRelay() {
+        scope.launch {
+            val localIp = StunClient.getLocalIpv4(context)
+            val localPort = router.localPort
+            // 1. Immediately send cached STUN or LAN-only candidate so same-Wi-Fi upgrades in ~10 ms
+            val initial = latestLocalEndpoint
+            val fastRecord = PeerEndpointRecord(
+                publicIp = initial?.publicIp ?: (localIp ?: "0.0.0.0"),
+                publicPort = initial?.publicPort ?: localPort,
+                localIp = initial?.localIp ?: localIp,
+                localPort = localPort,
+                timestamp = System.currentTimeMillis()
+            )
+            sendControl(CTRL_CANDIDATES, fastRecord.toBencodeBytes())
+
+            // 2. If we didn't have a fresh STUN endpoint yet, discover it in the background and send again
+            if (initial == null && _isUsingRelay.value) {
+                val discovered = discoverLocalEndpoint()
+                if (discovered != null && _isUsingRelay.value) {
+                    latestLocalEndpoint = discovered
+                    val stunRecord = PeerEndpointRecord(
+                        publicIp = discovered.publicIp,
+                        publicPort = discovered.publicPort,
+                        localIp = discovered.localIp ?: localIp,
+                        localPort = discovered.localPort,
+                        timestamp = System.currentTimeMillis()
+                    )
+                    sendControl(CTRL_CANDIDATES, stunRecord.toBencodeBytes())
+                }
+            }
+        }
+    }
+
+    /**
+     * Probes direct UDP hole-punching in the background while the call runs smoothly over the relay.
+     * Succeeds immediately on same Wi-Fi or Cone NAT; silently times out on Symmetric/Double CGNAT
+     * without affecting the active relay call.
+     */
+    private fun startBackgroundDirectUpgrade(peerRecord: PeerEndpointRecord) {
+        val tag = punchTag ?: return
+        directUpgradeJob?.cancel()
+        directUpgradeJob = scope.launch {
+            val punchPacket = ByteArray(3 + tag.size).apply {
+                this[0] = WL_MAGIC_0
+                this[1] = WL_MAGIC_1
+                this[2] = PKT_PUNCH
+                System.arraycopy(tag, 0, this, 3, tag.size)
+            }
+
+            val targets = linkedSetOf<InetSocketAddress>()
+            if (!peerRecord.localIp.isNullOrBlank() && peerRecord.localPort in 1..65535) {
+                try {
+                    targets.add(InetSocketAddress(InetAddress.getByName(peerRecord.localIp), peerRecord.localPort))
+                } catch (_: Exception) {
+                }
+            }
+            if (peerRecord.publicIp != "0.0.0.0" && peerRecord.publicPort in 1..65535) {
+                try {
+                    val pubAddr = InetAddress.getByName(peerRecord.publicIp)
+                    targets.add(InetSocketAddress(pubAddr, peerRecord.publicPort))
+                    for (delta in intArrayOf(-2, -1, 1, 2)) {
+                        val candidatePort = peerRecord.publicPort + delta
+                        if (candidatePort in 1..65535) {
+                            targets.add(InetSocketAddress(pubAddr, candidatePort))
+                        }
+                    }
+                } catch (_: Exception) {
+                }
+            }
+
+            if (targets.isEmpty()) return@launch
+            Log.d(TAG, "startBackgroundDirectUpgrade: probing ${targets.size} direct UDP targets while on relay")
+
+            val deadline = System.currentTimeMillis() + DIRECT_UPGRADE_TIMEOUT_MS
+            while (isActive && _isUsingRelay.value && System.currentTimeMillis() < deadline) {
+                val st = _state.value
+                if (st != CallConnectionState.RINGING_IN &&
+                    st != CallConnectionState.RINGING_OUT &&
+                    st != CallConnectionState.CONNECTED
+                ) {
+                    break
+                }
+                for (target in targets) {
+                    router.send(punchPacket, target)
+                }
+                delay(PUNCH_INTERVAL_MS)
+            }
+        }
     }
 
     private fun startKeepaliveLoop() {
@@ -1941,6 +2119,8 @@ class P2PCallTransport(
     private fun endCallInternal(reason: String) {
         Log.d(TAG, "endCallInternal: reason=$reason")
         keepaliveJob?.cancel()
+        directUpgradeJob?.cancel()
+        directUpgradeJob = null
         if (_state.value != CallConnectionState.ENDED) {
             _state.value = CallConnectionState.ENDED
             onCallEnded?.invoke(reason)
@@ -1991,6 +2171,7 @@ class P2PCallTransport(
         keepaliveJob?.cancel()
         idlePinholeJob?.cancel()
         activeCallJob?.cancel()
+        directUpgradeJob?.cancel()
         scope.cancel()
         router.close()
         okHttpClient.dispatcher.executorService.shutdown()
@@ -2058,6 +2239,7 @@ class P2PCallTransport(
         private const val CTRL_REJECT: Byte = 0x03
         private const val CTRL_HANGUP: Byte = 0x04
         private const val CTRL_KEEPALIVE: Byte = 0x05
+        private const val CTRL_CANDIDATES: Byte = 0x06
 
         private const val NONCE_SIZE = 12
         private const val PUNCH_TAG_SIZE = 8
@@ -2065,6 +2247,7 @@ class P2PCallTransport(
 
         private const val PUNCH_INTERVAL_MS = 150L
         private const val PUNCH_TIMEOUT_MS = 10_000L
+        private const val DIRECT_UPGRADE_TIMEOUT_MS = 6_000L
         private const val HANDSHAKE_TIMEOUT_MS = 8_000L
         private const val KEEPALIVE_INTERVAL_MS = 5_000L
         private const val RING_RETRY_INTERVAL_MS = 1_000L

@@ -140,34 +140,38 @@ bool UdpTransport::start(const TransportConfig& config) {
 
     if (!config.useWebSocketRelay) {
         if (config.adoptedUdpFd >= 0) {
-            sockFd_ = config.adoptedUdpFd;
-            setNonBlocking(sockFd_);
+            setNonBlocking(config.adoptedUdpFd);
+            int tos = 0xB8;
+            setsockopt(config.adoptedUdpFd, IPPROTO_IP, IP_TOS, &tos, sizeof(tos));
+            sockFd_.store(config.adoptedUdpFd, std::memory_order_release);
         } else {
-            sockFd_ = socket(AF_INET, SOCK_DGRAM, 0);
-            if (sockFd_ < 0) {
+            const int fd = socket(AF_INET, SOCK_DGRAM, 0);
+            if (fd < 0) {
                 __android_log_print(ANDROID_LOG_ERROR, kTag, "socket() failed: %d", errno);
                 stop();
                 return false;
             }
             int reuse = 1;
-            setsockopt(sockFd_, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse));
+            setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse));
             int bufSize = 262144;
-            setsockopt(sockFd_, SOL_SOCKET, SO_RCVBUF, &bufSize, sizeof(bufSize));
-            setsockopt(sockFd_, SOL_SOCKET, SO_SNDBUF, &bufSize, sizeof(bufSize));
+            setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &bufSize, sizeof(bufSize));
+            setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &bufSize, sizeof(bufSize));
             // Mark VoIP EF (Expedited Forwarding DSCP 46 -> TOS 0xB8) for Wi-Fi WMM priority
             int tos = 0xB8;
-            setsockopt(sockFd_, IPPROTO_IP, IP_TOS, &tos, sizeof(tos));
+            setsockopt(fd, IPPROTO_IP, IP_TOS, &tos, sizeof(tos));
 
             sockaddr_in bindAddr{};
             bindAddr.sin_family = AF_INET;
             bindAddr.sin_addr.s_addr = INADDR_ANY;
             bindAddr.sin_port = htons(static_cast<uint16_t>(config.localPort > 0 ? config.localPort : 0));
-            if (bind(sockFd_, reinterpret_cast<sockaddr*>(&bindAddr), sizeof(bindAddr)) != 0) {
+            if (bind(fd, reinterpret_cast<sockaddr*>(&bindAddr), sizeof(bindAddr)) != 0) {
                 __android_log_print(ANDROID_LOG_ERROR, kTag, "bind(port=%d) failed: %d", config.localPort, errno);
+                close(fd);
                 stop();
                 return false;
             }
-            setNonBlocking(sockFd_);
+            setNonBlocking(fd);
+            sockFd_.store(fd, std::memory_order_release);
         }
     }
 
@@ -188,9 +192,9 @@ void UdpTransport::stop() {
         rxThread_.join();
     }
 
-    if (sockFd_ >= 0) {
-        close(sockFd_);
-        sockFd_ = -1;
+    const int fd = sockFd_.exchange(-1, std::memory_order_acq_rel);
+    if (fd >= 0) {
+        close(fd);
     }
     if (wakePipe_[0] >= 0) {
         close(wakePipe_[0]);
@@ -209,25 +213,53 @@ void UdpTransport::updateRemoteEndpoint(
     const std::string& remoteIp,
     int remotePort,
     const std::vector<uint8_t>& udpRelayPrefix,
-    bool useWebSocketRelay
+    bool useWebSocketRelay,
+    int adoptedUdpFd
 ) {
-    std::lock_guard<std::mutex> lock(endpointMutex_);
-    useWebSocketRelay_.store(useWebSocketRelay, std::memory_order_release);
-    udpRelayPrefix_ = udpRelayPrefix;
-    hasUdpRelayPrefix_.store(!udpRelayPrefix_.empty(), std::memory_order_release);
+    {
+        std::lock_guard<std::mutex> lock(endpointMutex_);
+        udpRelayPrefix_ = udpRelayPrefix;
+        hasUdpRelayPrefix_.store(!udpRelayPrefix_.empty(), std::memory_order_release);
 
-    if (!remoteIp.empty() && remotePort > 0 && remotePort <= 65535) {
-        sockaddr_in addr{};
-        addr.sin_family = AF_INET;
-        addr.sin_port = htons(static_cast<uint16_t>(remotePort));
-        if (inet_pton(AF_INET, remoteIp.c_str(), &addr.sin_addr) == 1) {
-            remoteAddr_ = addr;
-            hasRemoteAddr_ = true;
+        if (!remoteIp.empty() && remotePort > 0 && remotePort <= 65535) {
+            sockaddr_in addr{};
+            addr.sin_family = AF_INET;
+            addr.sin_port = htons(static_cast<uint16_t>(remotePort));
+            if (inet_pton(AF_INET, remoteIp.c_str(), &addr.sin_addr) == 1) {
+                remoteAddr_ = addr;
+                hasRemoteAddr_ = true;
+            } else {
+                hasRemoteAddr_ = false;
+            }
         } else {
             hasRemoteAddr_ = false;
         }
-    } else {
-        hasRemoteAddr_ = false;
+
+        if (!useWebSocketRelay && adoptedUdpFd >= 0) {
+            setNonBlocking(adoptedUdpFd);
+            int tos = 0xB8;
+            setsockopt(adoptedUdpFd, IPPROTO_IP, IP_TOS, &tos, sizeof(tos));
+            const int prevFd = sockFd_.exchange(adoptedUdpFd, std::memory_order_acq_rel);
+            if (prevFd >= 0 && prevFd != adoptedUdpFd) {
+                close(prevFd);
+            }
+            __android_log_print(
+                ANDROID_LOG_INFO,
+                kTag,
+                "Adopted UDP fd=%d mid-call for direct P2P upgrade (%s:%d)",
+                adoptedUdpFd,
+                remoteIp.c_str(),
+                remotePort
+            );
+        }
+
+        useWebSocketRelay_.store(useWebSocketRelay, std::memory_order_release);
+    }
+
+    // Wake poll() thread immediately so it begins polling the newly adopted UDP socket
+    if (wakePipe_[1] >= 0) {
+        const uint8_t b = 1;
+        (void)write(wakePipe_[1], &b, 1);
     }
 }
 
@@ -243,7 +275,8 @@ bool UdpTransport::transmitWirePacket(const uint8_t* wlPacket, size_t wlLen) {
         return false;
     }
 
-    if (sockFd_ < 0) return false;
+    const int fd = sockFd_.load(std::memory_order_acquire);
+    if (fd < 0) return false;
 
     sockaddr_in dst{};
     uint8_t sendBuf[kMaxUdpPacketSize];
@@ -265,7 +298,7 @@ bool UdpTransport::transmitWirePacket(const uint8_t* wlPacket, size_t wlLen) {
     }
 
     const ssize_t sent = sendto(
-        sockFd_,
+        fd,
         ptr,
         sendLen,
         MSG_DONTWAIT,
@@ -569,8 +602,9 @@ void UdpTransport::rxLoop() {
         fds[nfds].revents = 0;
         ++nfds;
 
-        if (sockFd_ >= 0) {
-            fds[nfds].fd = sockFd_;
+        const int fd = sockFd_.load(std::memory_order_acquire);
+        if (fd >= 0) {
+            fds[nfds].fd = fd;
             fds[nfds].events = POLLIN;
             fds[nfds].revents = 0;
             ++nfds;
@@ -590,7 +624,7 @@ void UdpTransport::rxLoop() {
                     sockaddr_in sender{};
                     socklen_t senderLen = sizeof(sender);
                     const ssize_t n = recvfrom(
-                        sockFd_,
+                        fd,
                         rxBuf,
                         sizeof(rxBuf),
                         MSG_DONTWAIT,
