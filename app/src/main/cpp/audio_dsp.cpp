@@ -69,84 +69,26 @@ void AudioDsp::processCaptureFrame(int16_t* pcm, size_t samples) noexcept {
         floatBuf[i] = out;
     }
 
-    // 2. Lightweight NLMS Echo Suppression (using far-end playback reference when available)
-    size_t r = refReadIdx_.load(std::memory_order_relaxed);
-    const size_t w = refWriteIdx_.load(std::memory_order_acquire);
-    if (w - r > kRefRingSize - count) {
-        // Keep read cursor close to most recent playback
-        r = w - count;
-    }
-    if (w - r >= count) {
-        const size_t mask = kRefRingSize - 1;
-        float farFrameEnergy = 0.0f;
-        float nearFrameEnergy = 0.0f;
-        for (size_t i = 0; i < count; ++i) {
-            const float far = refRing_[(r + i) & mask];
-            farFrameEnergy += far * far;
-            nearFrameEnergy += floatBuf[i] * floatBuf[i];
-        }
-        farFrameEnergy /= static_cast<float>(count);
-        nearFrameEnergy /= static_cast<float>(count);
-        aecFarEnergy_ = 0.85f * aecFarEnergy_ + 0.15f * farFrameEnergy;
-        aecNearEnergy_ = 0.85f * aecNearEnergy_ + 0.15f * nearFrameEnergy;
+    // 2. Software decimated NLMS AEC bypassed: rely on Android VoiceCommunication HAL AEC
+    //    to avoid subtracting an unaligned 12 kHz aliased estimate from 48 kHz speech.
 
-        // Only run NLMS update when far-end is active and not strong double-talk
-        const bool farActive = aecFarEnergy_ > 1e-5f;
-        const bool doubleTalk = nearFrameEnergy > (aecFarEnergy_ * 2.5f + 1e-4f);
-        constexpr float kMu = 0.18f;
-        constexpr float kEps = 1e-4f;
-
-        if (farActive) {
-            float lastEcho = 0.0f;
-            for (size_t i = 0; i < count; i += kAecDecim) {
-                float farSample = refRing_[(r + i) & mask];
-                aecHistory_[aecHistPos_] = farSample;
-
-                float echoEst = 0.0f;
-                float norm = kEps;
-                size_t idx = aecHistPos_;
-                for (size_t t = 0; t < kAecTaps; ++t) {
-                    const float h = aecHistory_[idx];
-                    echoEst += aecWeights_[t] * h;
-                    norm += h * h;
-                    idx = (idx == 0) ? (kAecTaps - 1) : (idx - 1);
-                }
-
-                const float err = floatBuf[i] - echoEst;
-                if (!doubleTalk) {
-                    const float step = (kMu * err) / norm;
-                    idx = aecHistPos_;
-                    for (size_t t = 0; t < kAecTaps; ++t) {
-                        aecWeights_[t] = std::clamp(aecWeights_[t] + step * aecHistory_[idx], -1.5f, 1.5f);
-                        idx = (idx == 0) ? (kAecTaps - 1) : (idx - 1);
-                    }
-                }
-
-                // Subtract smoothly interpolated echo estimate across the 4-sample block
-                const size_t blockEnd = (i + kAecDecim < count) ? (i + kAecDecim) : count;
-                const float invDecim = 1.0f / static_cast<float>(blockEnd - i);
-                for (size_t j = i; j < blockEnd; ++j) {
-                    const float frac = static_cast<float>(j - i + 1) * invDecim;
-                    const float interpEcho = lastEcho + (echoEst - lastEcho) * frac;
-                    floatBuf[j] -= interpEcho;
-                }
-                lastEcho = echoEst;
-                aecHistPos_ = (aecHistPos_ + 1) % kAecTaps;
+    // 3. RNNoise neural noise suppression (48 kHz, run in 2 x 480-sample 10 ms halves per 20 ms frame)
+    float vadProb = 1.0f;
+    if (rnnoise_ != nullptr && nsEnabled_.load(std::memory_order_relaxed) && count >= kRnnoiseFrameSamples) {
+        float maxVad = 0.0f;
+        for (size_t offset = 0; offset + kRnnoiseFrameSamples <= count; offset += kRnnoiseFrameSamples) {
+            for (size_t i = 0; i < kRnnoiseFrameSamples; ++i) {
+                rnnoiseScratch_[i] = floatBuf[offset + i] * 32768.0f;
+            }
+            const float subVad = rnnoise_process_frame(rnnoise_, rnnoiseScratch_, rnnoiseScratch_);
+            if (subVad > maxVad) {
+                maxVad = subVad;
+            }
+            for (size_t i = 0; i < kRnnoiseFrameSamples; ++i) {
+                floatBuf[offset + i] = rnnoiseScratch_[i] * kInvInt16;
             }
         }
-        refReadIdx_.store(r + count, std::memory_order_release);
-    }
-
-    // 3. RNNoise neural noise suppression (48 kHz, exact 1 x 480-sample 10 ms frame)
-    float vadProb = 1.0f;
-    if (rnnoise_ != nullptr && nsEnabled_.load(std::memory_order_relaxed) && count == kRnnoiseFrameSamples) {
-        for (size_t i = 0; i < kRnnoiseFrameSamples; ++i) {
-            rnnoiseScratch_[i] = floatBuf[i] * 32768.0f;
-        }
-        vadProb = rnnoise_process_frame(rnnoise_, rnnoiseScratch_, rnnoiseScratch_);
-        for (size_t i = 0; i < kRnnoiseFrameSamples; ++i) {
-            floatBuf[i] = rnnoiseScratch_[i] * kInvInt16;
-        }
+        vadProb = maxVad;
     }
 
     // 4. Smooth AGC + soft limiter (only adapts gain up during speech to avoid pumping noise floor)

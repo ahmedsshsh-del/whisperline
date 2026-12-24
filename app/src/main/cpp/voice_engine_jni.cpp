@@ -17,8 +17,17 @@ struct JniEngineContext {
     jmethodID onSignalingPacketMethod{nullptr};
 };
 
-JNIEnv* attachCurrentThread(bool* didAttach) {
-    *didAttach = false;
+struct ThreadJniDetacher {
+    bool attached{false};
+
+    ~ThreadJniDetacher() {
+        if (attached && gJavaVm != nullptr) {
+            gJavaVm->DetachCurrentThread();
+        }
+    }
+};
+
+JNIEnv* getOrAttachThreadEnv() {
     if (gJavaVm == nullptr) return nullptr;
     JNIEnv* env = nullptr;
     const jint status = gJavaVm->GetEnv(reinterpret_cast<void**>(&env), JNI_VERSION_1_6);
@@ -26,18 +35,13 @@ JNIEnv* attachCurrentThread(bool* didAttach) {
         return env;
     }
     if (status == JNI_EDETACHED) {
+        thread_local ThreadJniDetacher detacher;
         if (gJavaVm->AttachCurrentThread(&env, nullptr) == JNI_OK) {
-            *didAttach = true;
+            detacher.attached = true;
             return env;
         }
     }
     return nullptr;
-}
-
-void detachIfNeeded(bool didAttach) {
-    if (didAttach && gJavaVm != nullptr) {
-        gJavaVm->DetachCurrentThread();
-    }
 }
 
 std::vector<uint8_t> jbyteArrayToVector(JNIEnv* env, jbyteArray arr) {
@@ -83,8 +87,7 @@ Java_com_whisperline_app_audio_NativeVoiceEngine_nativeCreate(
     ctx->engine.setTransportCallbacks(
         [ctx](const uint8_t* packet, size_t len) {
             if (ctx->kotlinCallbackObj == nullptr || ctx->onRelaySendMethod == nullptr) return;
-            bool attached = false;
-            JNIEnv* cbEnv = attachCurrentThread(&attached);
+            JNIEnv* cbEnv = getOrAttachThreadEnv();
             if (cbEnv == nullptr) return;
             jbyteArray arr = cbEnv->NewByteArray(static_cast<jsize>(len));
             if (arr != nullptr) {
@@ -95,12 +98,10 @@ Java_com_whisperline_app_audio_NativeVoiceEngine_nativeCreate(
             if (cbEnv->ExceptionCheck()) {
                 cbEnv->ExceptionClear();
             }
-            detachIfNeeded(attached);
         },
         [ctx](const uint8_t* data, size_t len, const char* senderIp, int senderPort) {
             if (ctx->kotlinCallbackObj == nullptr || ctx->onSignalingPacketMethod == nullptr) return;
-            bool attached = false;
-            JNIEnv* cbEnv = attachCurrentThread(&attached);
+            JNIEnv* cbEnv = getOrAttachThreadEnv();
             if (cbEnv == nullptr) return;
             jbyteArray arr = cbEnv->NewByteArray(static_cast<jsize>(len));
             jstring ipStr = cbEnv->NewStringUTF(senderIp != nullptr ? senderIp : "");
@@ -113,7 +114,6 @@ Java_com_whisperline_app_audio_NativeVoiceEngine_nativeCreate(
             if (cbEnv->ExceptionCheck()) {
                 cbEnv->ExceptionClear();
             }
-            detachIfNeeded(attached);
         }
     );
 

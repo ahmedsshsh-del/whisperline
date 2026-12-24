@@ -128,10 +128,25 @@ private:
     static constexpr size_t kMaxUdpPacketSize = 2048;
 
     void rxLoop();
-    void handleRawPacket(const uint8_t* data, size_t len, const sockaddr_in* sender, int64_t nowUs);
+    void handleRawPacket(const uint8_t* data, size_t len, const sockaddr_storage* sender, int64_t nowUs);
     void handleMediaPayload(uint64_t outerSeq, const uint8_t* payload, size_t payloadLen, int64_t nowUs);
     void sendControlMediaFrame(uint16_t flags, const uint8_t* extra, size_t extraLen);
     bool transmitWirePacket(const uint8_t* wlPacket, size_t wlLen);
+    static bool buildSockAddr(
+        const std::string& ip,
+        int port,
+        bool sockIsIpv6,
+        sockaddr_storage* outStorage,
+        socklen_t* outLen
+    ) noexcept;
+    static void formatSenderAddr(
+        const sockaddr_storage* sender,
+        char* ipOut,
+        size_t ipOutSize,
+        int* portOut
+    ) noexcept;
+    static bool detectSocketIsIpv6(int fd) noexcept;
+    static void applySocketDscp(int fd, bool isIpv6) noexcept;
     static int64_t monotonicTimeUs() noexcept;
 
     std::atomic<bool> running_{false};
@@ -140,7 +155,9 @@ private:
     std::thread rxThread_;
 
     mutable std::mutex endpointMutex_;
-    sockaddr_in remoteAddr_{};
+    bool sockIsIpv6_{false};
+    sockaddr_storage remoteAddr_{};
+    socklen_t remoteAddrLen_{0};
     bool hasRemoteAddr_{false};
     std::vector<uint8_t> udpRelayPrefix_;
     std::atomic<bool> hasUdpRelayPrefix_{false};
@@ -155,12 +172,19 @@ private:
     uint32_t localSsrc_{0};
 
     std::atomic<uint64_t> txSeq_{1};
+    std::atomic<uint64_t> audioMediaSeq_{1};
     std::atomic<uint32_t> txTimestamp_{0};
     std::atomic<int> rttMs_{0};
     std::atomic<uint64_t> txPackets_{0};
     std::atomic<uint64_t> rxPackets_{0};
     std::atomic<uint64_t> txBytes_{0};
     std::atomic<uint64_t> rxBytes_{0};
+    std::atomic<int64_t> lastSendErrLogUs_{0};
+
+    std::mutex rxSeqMutex_;
+    bool hasRxMediaSeq_{false};
+    uint16_t lastRxMediaSeq16_{0};
+    uint64_t rxMediaSeqCycles_{0};
 
     AudioCallback onAudio_;
     RelaySendCallback onRelaySend_;

@@ -102,6 +102,101 @@ int64_t UdpTransport::monotonicTimeUs() noexcept {
     return std::chrono::duration_cast<std::chrono::microseconds>(now).count();
 }
 
+bool UdpTransport::detectSocketIsIpv6(int fd) noexcept {
+    sockaddr_storage ss{};
+    socklen_t ssLen = sizeof(ss);
+    if (getsockname(fd, reinterpret_cast<sockaddr*>(&ss), &ssLen) == 0) {
+        return ss.ss_family == AF_INET6;
+    }
+    return false;
+}
+
+void UdpTransport::applySocketDscp(int fd, bool isIpv6) noexcept {
+    // Mark VoIP EF (Expedited Forwarding DSCP 46 -> TOS/TCLASS 0xB8) for Wi-Fi WMM priority
+    int dscp = 0xB8;
+    if (isIpv6) {
+        setsockopt(fd, IPPROTO_IPV6, IPV6_TCLASS, &dscp, sizeof(dscp));
+    } else {
+        setsockopt(fd, IPPROTO_IP, IP_TOS, &dscp, sizeof(dscp));
+    }
+}
+
+bool UdpTransport::buildSockAddr(
+    const std::string& ip,
+    int port,
+    bool sockIsIpv6,
+    sockaddr_storage* outStorage,
+    socklen_t* outLen
+) noexcept {
+    if (outStorage == nullptr || outLen == nullptr) return false;
+    std::memset(outStorage, 0, sizeof(*outStorage));
+    *outLen = 0;
+
+    if (ip.empty() || port <= 0 || port > 65535) return false;
+
+    if (sockIsIpv6) {
+        in_addr v4{};
+        if (inet_pton(AF_INET, ip.c_str(), &v4) == 1) {
+            auto* sin6 = reinterpret_cast<sockaddr_in6*>(outStorage);
+            sin6->sin6_family = AF_INET6;
+            sin6->sin6_port = htons(static_cast<uint16_t>(port));
+            sin6->sin6_addr.s6_addr[10] = 0xFF;
+            sin6->sin6_addr.s6_addr[11] = 0xFF;
+            std::memcpy(&sin6->sin6_addr.s6_addr[12], &v4, 4);
+            *outLen = sizeof(sockaddr_in6);
+            return true;
+        }
+        in6_addr v6{};
+        if (inet_pton(AF_INET6, ip.c_str(), &v6) == 1) {
+            auto* sin6 = reinterpret_cast<sockaddr_in6*>(outStorage);
+            sin6->sin6_family = AF_INET6;
+            sin6->sin6_port = htons(static_cast<uint16_t>(port));
+            sin6->sin6_addr = v6;
+            *outLen = sizeof(sockaddr_in6);
+            return true;
+        }
+        return false;
+    }
+
+    in_addr v4{};
+    if (inet_pton(AF_INET, ip.c_str(), &v4) == 1) {
+        auto* sin = reinterpret_cast<sockaddr_in*>(outStorage);
+        sin->sin_family = AF_INET;
+        sin->sin_port = htons(static_cast<uint16_t>(port));
+        sin->sin_addr = v4;
+        *outLen = sizeof(sockaddr_in);
+        return true;
+    }
+    return false;
+}
+
+void UdpTransport::formatSenderAddr(
+    const sockaddr_storage* sender,
+    char* ipOut,
+    size_t ipOutSize,
+    int* portOut
+) noexcept {
+    if (ipOut != nullptr && ipOutSize > 0) ipOut[0] = '\0';
+    if (portOut != nullptr) *portOut = 0;
+    if (sender == nullptr || ipOut == nullptr || ipOutSize == 0) return;
+
+    if (sender->ss_family == AF_INET) {
+        const auto* sin = reinterpret_cast<const sockaddr_in*>(sender);
+        inet_ntop(AF_INET, &sin->sin_addr, ipOut, static_cast<socklen_t>(ipOutSize));
+        if (portOut != nullptr) *portOut = ntohs(sin->sin_port);
+    } else if (sender->ss_family == AF_INET6) {
+        const auto* sin6 = reinterpret_cast<const sockaddr_in6*>(sender);
+        if (portOut != nullptr) *portOut = ntohs(sin6->sin6_port);
+        if (IN6_IS_ADDR_V4MAPPED(&sin6->sin6_addr)) {
+            in_addr v4{};
+            std::memcpy(&v4, &sin6->sin6_addr.s6_addr[12], 4);
+            inet_ntop(AF_INET, &v4, ipOut, static_cast<socklen_t>(ipOutSize));
+        } else {
+            inet_ntop(AF_INET6, &sin6->sin6_addr, ipOut, static_cast<socklen_t>(ipOutSize));
+        }
+    }
+}
+
 bool UdpTransport::start(const TransportConfig& config) {
     stop();
 
@@ -122,14 +217,20 @@ bool UdpTransport::start(const TransportConfig& config) {
 
     localSsrc_ = static_cast<uint32_t>(monotonicTimeUs() & 0xFFFFFFFFu) ^ 0x574C4E31u;
     txSeq_.store(1, std::memory_order_relaxed);
+    audioMediaSeq_.store(1, std::memory_order_relaxed);
     txTimestamp_.store(0, std::memory_order_relaxed);
     rttMs_.store(0, std::memory_order_relaxed);
     txPackets_.store(0, std::memory_order_relaxed);
     rxPackets_.store(0, std::memory_order_relaxed);
     txBytes_.store(0, std::memory_order_relaxed);
     rxBytes_.store(0, std::memory_order_relaxed);
-
-    updateRemoteEndpoint(config.remoteIp, config.remotePort, config.udpRelayPrefix, config.useWebSocketRelay);
+    lastSendErrLogUs_.store(0, std::memory_order_relaxed);
+    {
+        std::lock_guard<std::mutex> lock(rxSeqMutex_);
+        hasRxMediaSeq_ = false;
+        lastRxMediaSeq16_ = 0;
+        rxMediaSeqCycles_ = 0;
+    }
 
     if (pipe(wakePipe_) != 0) {
         __android_log_print(ANDROID_LOG_ERROR, kTag, "pipe() failed: %d", errno);
@@ -141,9 +242,20 @@ bool UdpTransport::start(const TransportConfig& config) {
     if (!config.useWebSocketRelay) {
         if (config.adoptedUdpFd >= 0) {
             setNonBlocking(config.adoptedUdpFd);
-            int tos = 0xB8;
-            setsockopt(config.adoptedUdpFd, IPPROTO_IP, IP_TOS, &tos, sizeof(tos));
+            const bool isIpv6 = detectSocketIsIpv6(config.adoptedUdpFd);
+            applySocketDscp(config.adoptedUdpFd, isIpv6);
+            {
+                std::lock_guard<std::mutex> lock(endpointMutex_);
+                sockIsIpv6_ = isIpv6;
+            }
             sockFd_.store(config.adoptedUdpFd, std::memory_order_release);
+            __android_log_print(
+                ANDROID_LOG_INFO,
+                kTag,
+                "Adopted UDP fd=%d on start (ipv6=%d)",
+                config.adoptedUdpFd,
+                isIpv6 ? 1 : 0
+            );
         } else {
             const int fd = socket(AF_INET, SOCK_DGRAM, 0);
             if (fd < 0) {
@@ -156,9 +268,6 @@ bool UdpTransport::start(const TransportConfig& config) {
             int bufSize = 262144;
             setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &bufSize, sizeof(bufSize));
             setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &bufSize, sizeof(bufSize));
-            // Mark VoIP EF (Expedited Forwarding DSCP 46 -> TOS 0xB8) for Wi-Fi WMM priority
-            int tos = 0xB8;
-            setsockopt(fd, IPPROTO_IP, IP_TOS, &tos, sizeof(tos));
 
             sockaddr_in bindAddr{};
             bindAddr.sin_family = AF_INET;
@@ -171,9 +280,20 @@ bool UdpTransport::start(const TransportConfig& config) {
                 return false;
             }
             setNonBlocking(fd);
+            const bool isIpv6 = detectSocketIsIpv6(fd);
+            applySocketDscp(fd, isIpv6);
+            {
+                std::lock_guard<std::mutex> lock(endpointMutex_);
+                sockIsIpv6_ = isIpv6;
+            }
             sockFd_.store(fd, std::memory_order_release);
         }
+    } else {
+        std::lock_guard<std::mutex> lock(endpointMutex_);
+        sockIsIpv6_ = false;
     }
+
+    updateRemoteEndpoint(config.remoteIp, config.remotePort, config.udpRelayPrefix, config.useWebSocketRelay);
 
     running_.store(true, std::memory_order_release);
     rxThread_ = std::thread(&UdpTransport::rxLoop, this);
@@ -221,24 +341,18 @@ void UdpTransport::updateRemoteEndpoint(
         udpRelayPrefix_ = udpRelayPrefix;
         hasUdpRelayPrefix_.store(!udpRelayPrefix_.empty(), std::memory_order_release);
 
-        if (!remoteIp.empty() && remotePort > 0 && remotePort <= 65535) {
-            sockaddr_in addr{};
-            addr.sin_family = AF_INET;
-            addr.sin_port = htons(static_cast<uint16_t>(remotePort));
-            if (inet_pton(AF_INET, remoteIp.c_str(), &addr.sin_addr) == 1) {
-                remoteAddr_ = addr;
-                hasRemoteAddr_ = true;
-            } else {
-                hasRemoteAddr_ = false;
+        if (useWebSocketRelay) {
+            const int prevFd = sockFd_.exchange(-1, std::memory_order_acq_rel);
+            if (prevFd >= 0) {
+                close(prevFd);
+                __android_log_print(ANDROID_LOG_INFO, kTag, "Released adopted UDP fd=%d on switch to WebSocket relay", prevFd);
             }
-        } else {
-            hasRemoteAddr_ = false;
-        }
-
-        if (!useWebSocketRelay && adoptedUdpFd >= 0) {
+            sockIsIpv6_ = false;
+        } else if (adoptedUdpFd >= 0) {
             setNonBlocking(adoptedUdpFd);
-            int tos = 0xB8;
-            setsockopt(adoptedUdpFd, IPPROTO_IP, IP_TOS, &tos, sizeof(tos));
+            const bool isIpv6 = detectSocketIsIpv6(adoptedUdpFd);
+            applySocketDscp(adoptedUdpFd, isIpv6);
+            sockIsIpv6_ = isIpv6;
             const int prevFd = sockFd_.exchange(adoptedUdpFd, std::memory_order_acq_rel);
             if (prevFd >= 0 && prevFd != adoptedUdpFd) {
                 close(prevFd);
@@ -246,17 +360,25 @@ void UdpTransport::updateRemoteEndpoint(
             __android_log_print(
                 ANDROID_LOG_INFO,
                 kTag,
-                "Adopted UDP fd=%d mid-call for direct P2P upgrade (%s:%d)",
+                "Adopted UDP fd=%d mid-call for direct P2P upgrade (%s:%d, ipv6=%d)",
                 adoptedUdpFd,
                 remoteIp.c_str(),
-                remotePort
+                remotePort,
+                isIpv6 ? 1 : 0
             );
+        }
+
+        if (!useWebSocketRelay && buildSockAddr(remoteIp, remotePort, sockIsIpv6_, &remoteAddr_, &remoteAddrLen_)) {
+            hasRemoteAddr_ = true;
+        } else {
+            hasRemoteAddr_ = false;
+            remoteAddrLen_ = 0;
         }
 
         useWebSocketRelay_.store(useWebSocketRelay, std::memory_order_release);
     }
 
-    // Wake poll() thread immediately so it begins polling the newly adopted UDP socket
+    // Wake poll() thread immediately so it begins/stops polling the UDP socket
     if (wakePipe_[1] >= 0) {
         const uint8_t b = 1;
         (void)write(wakePipe_[1], &b, 1);
@@ -278,15 +400,17 @@ bool UdpTransport::transmitWirePacket(const uint8_t* wlPacket, size_t wlLen) {
     const int fd = sockFd_.load(std::memory_order_acquire);
     if (fd < 0) return false;
 
-    sockaddr_in dst{};
+    sockaddr_storage dst{};
+    socklen_t dstLen = 0;
     uint8_t sendBuf[kMaxUdpPacketSize];
     const uint8_t* ptr = wlPacket;
     size_t sendLen = wlLen;
 
     {
         std::lock_guard<std::mutex> lock(endpointMutex_);
-        if (!hasRemoteAddr_) return false;
+        if (!hasRemoteAddr_ || remoteAddrLen_ == 0) return false;
         dst = remoteAddr_;
+        dstLen = remoteAddrLen_;
         if (!udpRelayPrefix_.empty()) {
             const size_t prefixLen = udpRelayPrefix_.size();
             if (prefixLen + wlLen > sizeof(sendBuf)) return false;
@@ -303,11 +427,28 @@ bool UdpTransport::transmitWirePacket(const uint8_t* wlPacket, size_t wlLen) {
         sendLen,
         MSG_DONTWAIT,
         reinterpret_cast<const sockaddr*>(&dst),
-        sizeof(dst)
+        dstLen
     );
     if (sent > 0) {
         txBytes_.fetch_add(static_cast<uint64_t>(sent), std::memory_order_relaxed);
         return true;
+    }
+
+    const int err = errno;
+    const int64_t nowUs = monotonicTimeUs();
+    int64_t prevLogUs = lastSendErrLogUs_.load(std::memory_order_relaxed);
+    if (nowUs - prevLogUs >= 2000000 &&
+        lastSendErrLogUs_.compare_exchange_strong(prevLogUs, nowUs, std::memory_order_relaxed)) {
+        __android_log_print(
+            ANDROID_LOG_WARN,
+            kTag,
+            "sendto(fd=%d, len=%zu, family=%d) failed: errno=%d (%s)",
+            fd,
+            sendLen,
+            static_cast<int>(dst.ss_family),
+            err,
+            std::strerror(err)
+        );
     }
     return false;
 }
@@ -318,10 +459,11 @@ bool UdpTransport::sendAudioFrame(const uint8_t* opusData, size_t opusLen, bool 
     }
 
     const uint64_t seq64 = txSeq_.fetch_add(1, std::memory_order_relaxed);
-    const uint32_t ts = txTimestamp_.fetch_add(480, std::memory_order_relaxed);
+    const uint64_t mediaSeq = audioMediaSeq_.fetch_add(1, std::memory_order_relaxed);
+    const uint32_t ts = txTimestamp_.fetch_add(960, std::memory_order_relaxed);
 
     MediaHeader mh;
-    mh.seq = static_cast<uint16_t>(seq64 & 0xFFFFu);
+    mh.seq = static_cast<uint16_t>(mediaSeq & 0xFFFFu);
     mh.timestamp = ts;
     mh.ssrc = localSsrc_;
     mh.flags = MediaHeader::kFlagMagic | MediaHeader::kFlagAudio | (fecEnabled ? MediaHeader::kFlagFec : 0u);
@@ -390,7 +532,7 @@ void UdpTransport::sendControlMediaFrame(uint16_t flags, const uint8_t* extra, s
 
     const uint64_t seq64 = txSeq_.fetch_add(1, std::memory_order_relaxed);
     MediaHeader mh;
-    mh.seq = static_cast<uint16_t>(seq64 & 0xFFFFu);
+    mh.seq = 0; // Control frames do not advance audioMediaSeq_
     mh.timestamp = txTimestamp_.load(std::memory_order_relaxed);
     mh.ssrc = localSsrc_;
     mh.flags = MediaHeader::kFlagMagic | flags;
@@ -459,7 +601,7 @@ void UdpTransport::onRelayPacketReceived(const uint8_t* data, size_t len) {
 void UdpTransport::handleRawPacket(
     const uint8_t* data,
     size_t len,
-    const sockaddr_in* sender,
+    const sockaddr_storage* sender,
     int64_t nowUs
 ) {
     // WhisperLine framed packet ("WL" + type)
@@ -492,9 +634,10 @@ void UdpTransport::handleRawPacket(
 
         // Non-audio WhisperLine packet (e.g. PKT_CONTROL HANGUP/KEEPALIVE) -> forward to Kotlin signaling
         if (sender != nullptr && onSignaling_) {
-            char ipBuf[INET_ADDRSTRLEN]{};
-            inet_ntop(AF_INET, &sender->sin_addr, ipBuf, sizeof(ipBuf));
-            onSignaling_(data, len, ipBuf, ntohs(sender->sin_port));
+            char ipBuf[INET6_ADDRSTRLEN]{};
+            int senderPort = 0;
+            formatSenderAddr(sender, ipBuf, sizeof(ipBuf), &senderPort);
+            onSignaling_(data, len, ipBuf, senderPort);
         }
         return;
     }
@@ -532,9 +675,10 @@ void UdpTransport::handleRawPacket(
 
     // Any other packet (STUN, DHT, WLOK) on adopted socket -> forward to Kotlin UdpSocketRouter
     if (sender != nullptr && onSignaling_) {
-        char ipBuf[INET_ADDRSTRLEN]{};
-        inet_ntop(AF_INET, &sender->sin_addr, ipBuf, sizeof(ipBuf));
-        onSignaling_(data, len, ipBuf, ntohs(sender->sin_port));
+        char ipBuf[INET6_ADDRSTRLEN]{};
+        int senderPort = 0;
+        formatSenderAddr(sender, ipBuf, sizeof(ipBuf), &senderPort);
+        onSignaling_(data, len, ipBuf, senderPort);
     }
 }
 
@@ -573,8 +717,34 @@ void UdpTransport::handleMediaPayload(
             return;
         }
         if ((mh.flags & MediaHeader::kFlagAudio) != 0 && bodyLen > 0 && onAudio_) {
+            // Unwrap 16-bit audio media sequence number so control frames never cause jitter gaps
+            uint64_t audioSeq = 0;
+            {
+                std::lock_guard<std::mutex> lock(rxSeqMutex_);
+                if (!hasRxMediaSeq_) {
+                    hasRxMediaSeq_ = true;
+                    lastRxMediaSeq16_ = mh.seq;
+                    rxMediaSeqCycles_ = 0;
+                    audioSeq = static_cast<uint64_t>(mh.seq);
+                } else {
+                    const int16_t diff = static_cast<int16_t>(mh.seq - lastRxMediaSeq16_);
+                    if (diff > 0) {
+                        if (mh.seq < lastRxMediaSeq16_) {
+                            rxMediaSeqCycles_ += 0x10000ULL;
+                        }
+                        lastRxMediaSeq16_ = mh.seq;
+                        audioSeq = rxMediaSeqCycles_ + static_cast<uint64_t>(mh.seq);
+                    } else {
+                        uint64_t cycles = rxMediaSeqCycles_;
+                        if (mh.seq > lastRxMediaSeq16_ && cycles >= 0x10000ULL) {
+                            cycles -= 0x10000ULL;
+                        }
+                        audioSeq = cycles + static_cast<uint64_t>(mh.seq);
+                    }
+                }
+            }
             rxPackets_.fetch_add(1, std::memory_order_relaxed);
-            onAudio_(outerSeq, body, bodyLen, nowUs);
+            onAudio_(audioSeq, body, bodyLen, nowUs);
         }
         return;
     }
@@ -621,7 +791,7 @@ void UdpTransport::rxLoop() {
             }
             if (nfds > 1 && (fds[1].revents & POLLIN)) {
                 while (running_.load(std::memory_order_acquire)) {
-                    sockaddr_in sender{};
+                    sockaddr_storage sender{};
                     socklen_t senderLen = sizeof(sender);
                     const ssize_t n = recvfrom(
                         fd,

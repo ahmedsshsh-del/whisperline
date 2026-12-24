@@ -32,22 +32,31 @@ void OboeAudioIO::signalFutex(std::atomic<uint32_t>& seq, std::atomic<uint32_t>&
     }
 }
 
-void OboeAudioIO::waitFutex(std::atomic<uint32_t>& seq, std::atomic<uint32_t>& waiters, int timeoutMs) noexcept {
-    const uint32_t observed = seq.load(std::memory_order_acquire);
+void OboeAudioIO::waitFutex(
+    std::atomic<uint32_t>& seq,
+    std::atomic<uint32_t>& waiters,
+    uint32_t observedSeq,
+    int timeoutMs
+) noexcept {
+    if (seq.load(std::memory_order_acquire) != observedSeq) {
+        return;
+    }
     struct timespec ts{};
     ts.tv_sec = timeoutMs / 1000;
     ts.tv_nsec = (timeoutMs % 1000) * 1000000L;
     waiters.fetch_add(1, std::memory_order_acq_rel);
-    syscall(SYS_futex, reinterpret_cast<uint32_t*>(&seq), FUTEX_WAIT_PRIVATE, observed, &ts, nullptr, 0);
+    if (seq.load(std::memory_order_acquire) == observedSeq) {
+        syscall(SYS_futex, reinterpret_cast<uint32_t*>(&seq), FUTEX_WAIT_PRIVATE, observedSeq, &ts, nullptr, 0);
+    }
     waiters.fetch_sub(1, std::memory_order_acq_rel);
 }
 
-void OboeAudioIO::waitForCaptureData(int timeoutMs) noexcept {
-    waitFutex(captureWakeSeq_, captureWaiters_, timeoutMs);
+void OboeAudioIO::waitForCaptureData(uint32_t observedSeq, int timeoutMs) noexcept {
+    waitFutex(captureWakeSeq_, captureWaiters_, observedSeq, timeoutMs);
 }
 
-void OboeAudioIO::waitForPlaybackSpace(int timeoutMs) noexcept {
-    waitFutex(playbackWakeSeq_, playbackWaiters_, timeoutMs);
+void OboeAudioIO::waitForPlaybackSpace(uint32_t observedSeq, int timeoutMs) noexcept {
+    waitFutex(playbackWakeSeq_, playbackWaiters_, observedSeq, timeoutMs);
 }
 
 void OboeAudioIO::wakeWorkers() noexcept {
@@ -69,6 +78,8 @@ bool OboeAudioIO::start() {
     outResamplePhase_ = 0.0;
     inLastSample_ = 0;
     outLastSample_ = 0;
+    outCurrSample_ = 0;
+    outResamplePrimed_ = false;
     inputNeedsRestart_.store(false, std::memory_order_relaxed);
     outputNeedsRestart_.store(false, std::memory_order_relaxed);
     captureOverruns_.store(0, std::memory_order_relaxed);
@@ -181,42 +192,19 @@ bool OboeAudioIO::openInputStreamLocked() {
         return builder.openStream(inputStream_);
     };
 
-    // Try VoiceCommunication first; if Android HAL downgrades PerformanceMode away from
-    // LowLatency (common on OEM voice-DSP paths adding 60-120ms), probe VoiceRecognition /
-    // Unprocessed so we get true hardware AAudio fast-track (native RNNoise + AEC handle DSP).
-    const oboe::InputPreset presets[] = {
-        oboe::InputPreset::VoiceCommunication,
-        oboe::InputPreset::VoiceRecognition,
-        oboe::InputPreset::Unprocessed
-    };
-
-    for (oboe::InputPreset preset : presets) {
-        oboe::Result res = tryOpen(preset, oboe::SharingMode::Exclusive, oboe::PerformanceMode::LowLatency);
-        if (res != oboe::Result::OK) {
-            res = tryOpen(preset, oboe::SharingMode::Shared, oboe::PerformanceMode::LowLatency);
-        }
-        if (res == oboe::Result::OK && inputStream_) {
-            if (inputStream_->getPerformanceMode() == oboe::PerformanceMode::LowLatency) {
-                inputSampleRate_.store(inputStream_->getSampleRate(), std::memory_order_relaxed);
-                return true;
-            }
-            // Got a non-low-latency stream; close and try next preset for fast-track
-            __android_log_print(
-                ANDROID_LOG_WARN,
-                kTag,
-                "InputPreset %d downgraded from LowLatency; probing fast-track preset",
-                static_cast<int>(preset)
-            );
-            closeInputStreamLocked();
-        }
-    }
-
-    // Fallback: accept VoiceCommunication with whatever performance mode the device supports
+    // Always prefer InputPreset::VoiceCommunication so Android hardware AEC/NS stays active
     oboe::Result res = tryOpen(
         oboe::InputPreset::VoiceCommunication,
-        oboe::SharingMode::Shared,
+        oboe::SharingMode::Exclusive,
         oboe::PerformanceMode::LowLatency
     );
+    if (res != oboe::Result::OK) {
+        res = tryOpen(
+            oboe::InputPreset::VoiceCommunication,
+            oboe::SharingMode::Shared,
+            oboe::PerformanceMode::LowLatency
+        );
+    }
     if (res != oboe::Result::OK) {
         res = tryOpen(
             oboe::InputPreset::VoiceCommunication,
@@ -261,11 +249,13 @@ bool OboeAudioIO::openOutputStreamLocked() {
         return false;
     }
 
-    // Keep output HAL buffer tight (~1-2 bursts, capped around 10 ms / 480 frames)
+    // Keep output HAL buffer at 2 bursts (never 1 burst, which causes constant glitches)
     const int32_t burst = outputStream_->getFramesPerBurst();
+    const int32_t capacity = outputStream_->getBufferCapacityInFrames();
     if (burst > 0) {
-        const int32_t targetBuf = (burst * 2 <= 480) ? (burst * 2) : burst;
+        const int32_t targetBuf = (capacity > 0) ? std::min(burst * 2, capacity) : (burst * 2);
         outputStream_->setBufferSizeInFrames(targetBuf);
+        outputFramesPerBurst_.store(burst, std::memory_order_relaxed);
     }
 
     outputSampleRate_.store(outputStream_->getSampleRate(), std::memory_order_relaxed);
@@ -352,8 +342,8 @@ oboe::DataCallbackResult OboeAudioIO::InputCallback::onAudioReady(
         }
     }
 
-    // Wake capture worker immediately when at least one 10 ms (480-sample) frame is ready
-    if (owner_->captureRing_.availableRead() >= 480) {
+    // Wake capture worker immediately when at least one 20 ms (960-sample) frame is ready
+    if (owner_->captureRing_.availableRead() >= 960) {
         signalFutex(owner_->captureWakeSeq_, owner_->captureWaiters_);
     }
 
@@ -382,38 +372,70 @@ oboe::DataCallbackResult OboeAudioIO::OutputCallback::onAudioReady(
             }
         }
     } else {
-        // Zero-allocation linear resampler from 48000 Hz -> hwRate
-        const double step = static_cast<double>(kTargetSampleRate) / static_cast<double>(hwRate);
-        const size_t needed48k = std::min(
-            kMaxCallbackScratch - 1,
-            static_cast<size_t>(std::ceil(static_cast<double>(numFrames) * step)) + 2
-        );
-        const size_t got = owner_->playbackRing_.read(owner_->outputResampleBuf_, needed48k);
-        if (got == 0) {
-            std::memset(dst, 0, static_cast<size_t>(numFrames) * sizeof(int16_t));
-            owner_->playbackUnderruns_.fetch_add(1, std::memory_order_relaxed);
-            signalFutex(owner_->playbackWakeSeq_, owner_->playbackWaiters_);
-            return oboe::DataCallbackResult::Continue;
+        // Zero-allocation phase-continuous linear resampler from 48000 Hz -> hwRate
+        if (!owner_->outResamplePrimed_) {
+            int16_t firstSample = 0;
+            if (owner_->playbackRing_.read(&firstSample, 1) == 0) {
+                std::memset(dst, 0, static_cast<size_t>(numFrames) * sizeof(int16_t));
+                owner_->playbackUnderruns_.fetch_add(1, std::memory_order_relaxed);
+                signalFutex(owner_->playbackWakeSeq_, owner_->playbackWaiters_);
+                return oboe::DataCallbackResult::Continue;
+            }
+            owner_->outLastSample_ = firstSample;
+            owner_->outCurrSample_ = firstSample;
+            owner_->outResamplePhase_ = 0.0;
+            owner_->outResamplePrimed_ = true;
         }
 
-        double pos = 0.0;
+        const double step = static_cast<double>(kTargetSampleRate) / static_cast<double>(hwRate);
+        const double startPos = owner_->outResamplePhase_;
+        const double endPos = startPos + static_cast<double>(numFrames) * step;
+        const size_t advanceCount = std::min(
+            kMaxCallbackScratch - 2,
+            static_cast<size_t>(std::floor(endPos))
+        );
+
+        owner_->outputResampleBuf_[0] = owner_->outLastSample_;
+        owner_->outputResampleBuf_[1] = owner_->outCurrSample_;
+        const size_t got = (advanceCount > 0)
+                               ? owner_->playbackRing_.read(owner_->outputResampleBuf_ + 2, advanceCount)
+                               : 0;
+        const size_t totalBuf = 2 + got;
+
+        double pos = startPos;
         for (int32_t i = 0; i < numFrames; ++i) {
             const size_t idx = static_cast<size_t>(pos);
-            if (idx >= got) {
+            if (idx + 1 >= totalBuf) {
                 dst[i] = 0;
             } else {
                 const double frac = pos - static_cast<double>(idx);
                 const int16_t s0 = owner_->outputResampleBuf_[idx];
-                const int16_t s1 = (idx + 1 < got) ? owner_->outputResampleBuf_[idx + 1] : s0;
+                const int16_t s1 = owner_->outputResampleBuf_[idx + 1];
                 const double val = static_cast<double>(s0) + (static_cast<double>(s1) - static_cast<double>(s0)) * frac;
                 dst[i] = static_cast<int16_t>(val);
             }
             pos += step;
         }
+
+        if (got == advanceCount) {
+            owner_->outLastSample_ = owner_->outputResampleBuf_[advanceCount];
+            owner_->outCurrSample_ = owner_->outputResampleBuf_[advanceCount + 1];
+            owner_->outResamplePhase_ = endPos - static_cast<double>(advanceCount);
+        } else {
+            owner_->outLastSample_ = owner_->outputResampleBuf_[totalBuf - 1];
+            owner_->outCurrSample_ = 0;
+            owner_->outResamplePhase_ = 0.0;
+            owner_->outResamplePrimed_ = false;
+            owner_->playbackUnderruns_.fetch_add(1, std::memory_order_relaxed);
+        }
     }
 
-    // Wake playback decoder immediately when playbackRing drops below 1 frame (480 samples)
-    if (owner_->playbackRing_.availableRead() < 480) {
+    // Wake playback decoder whenever playbackRing drops below target cushion (>= 1920 samples)
+    const size_t wakeThreshold = std::max<size_t>(
+        1920,
+        static_cast<size_t>(owner_->outputFramesPerBurst_.load(std::memory_order_relaxed)) * 2
+    );
+    if (owner_->playbackRing_.availableRead() < wakeThreshold) {
         signalFutex(owner_->playbackWakeSeq_, owner_->playbackWaiters_);
     }
 

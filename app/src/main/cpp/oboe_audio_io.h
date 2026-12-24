@@ -43,16 +43,27 @@ public:
     void restartIfDisconnected();
 
     /**
+     * Observe sequence counter BEFORE checking ring buffer to avoid futex lost-wakeup races.
+     */
+    uint32_t captureWakeSeq() const noexcept {
+        return captureWakeSeq_.load(std::memory_order_acquire);
+    }
+
+    uint32_t playbackWakeSeq() const noexcept {
+        return playbackWakeSeq_.load(std::memory_order_acquire);
+    }
+
+    /**
      * Event-driven wait for capture audio (woken immediately by InputCallback via futex).
      * Never blocks longer than [timeoutMs].
      */
-    void waitForCaptureData(int timeoutMs) noexcept;
+    void waitForCaptureData(uint32_t observedSeq, int timeoutMs) noexcept;
 
     /**
      * Event-driven wait for playback ring space (woken immediately by OutputCallback via futex).
      * Never blocks longer than [timeoutMs].
      */
-    void waitForPlaybackSpace(int timeoutMs) noexcept;
+    void waitForPlaybackSpace(uint32_t observedSeq, int timeoutMs) noexcept;
 
     /**
      * Wakes any sleeping capture/playback worker threads (used during shutdown).
@@ -76,6 +87,10 @@ public:
 
     int32_t actualOutputSampleRate() const noexcept {
         return outputSampleRate_.load(std::memory_order_relaxed);
+    }
+
+    int32_t outputFramesPerBurst() const noexcept {
+        return outputFramesPerBurst_.load(std::memory_order_relaxed);
     }
 
     bool isLowLatency() const noexcept {
@@ -133,7 +148,12 @@ private:
     void closeOutputStreamLocked();
 
     static void signalFutex(std::atomic<uint32_t>& seq, std::atomic<uint32_t>& waiters) noexcept;
-    static void waitFutex(std::atomic<uint32_t>& seq, std::atomic<uint32_t>& waiters, int timeoutMs) noexcept;
+    static void waitFutex(
+        std::atomic<uint32_t>& seq,
+        std::atomic<uint32_t>& waiters,
+        uint32_t observedSeq,
+        int timeoutMs
+    ) noexcept;
 
     static constexpr size_t kMaxCallbackScratch = 4096;
 
@@ -161,6 +181,8 @@ private:
     double outResamplePhase_{0.0};
     int16_t inLastSample_{0};
     int16_t outLastSample_{0};
+    int16_t outCurrSample_{0};
+    bool outResamplePrimed_{false};
 
     std::atomic<bool> running_{false};
     std::atomic<bool> muted_{false};
@@ -168,6 +190,7 @@ private:
     std::atomic<bool> outputNeedsRestart_{false};
     std::atomic<int32_t> inputSampleRate_{kTargetSampleRate};
     std::atomic<int32_t> outputSampleRate_{kTargetSampleRate};
+    std::atomic<int32_t> outputFramesPerBurst_{480};
     std::atomic<bool> lowLatencyActive_{false};
     std::atomic<uint64_t> captureOverruns_{0};
     std::atomic<uint64_t> playbackUnderruns_{0};

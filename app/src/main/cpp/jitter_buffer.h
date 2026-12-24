@@ -15,10 +15,10 @@ namespace whisperline {
  */
 class JitterBuffer {
 public:
-    static constexpr size_t kFrameMs = 10;
-    static constexpr size_t kMinTargetFrames = 1;  // 10 ms ultra-low floor
-    static constexpr size_t kMaxTargetFrames = 8;  // 80 ms max cap
-    static constexpr size_t kSlotCount = 32;       // Power of 2, 320 ms span
+    static constexpr size_t kFrameMs = 20;
+    static constexpr size_t kMinTargetFrames = 2;  // 40 ms floor (enables In-Band FEC & absorbs bursts)
+    static constexpr size_t kMaxTargetFrames = 8;  // 160 ms max cap
+    static constexpr size_t kSlotCount = 32;       // Power of 2, 640 ms span
     static constexpr size_t kMaxPayloadBytes = 1275;
 
     enum class PopResult {
@@ -32,7 +32,7 @@ public:
     struct Stats {
         float jitterMs{0.0f};
         float packetLossPct{0.0f};
-        int targetDelayMs{10};
+        int targetDelayMs{40};
         uint64_t packetsReceived{0};
         uint64_t packetsLost{0};
     };

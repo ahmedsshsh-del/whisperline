@@ -7,7 +7,7 @@ plugins {
 android {
     namespace = "com.whisperline.app"
     compileSdk = 35
-    ndkVersion = "28.2.13676358"
+    ndkVersion = "27.2.12479018"
 
     defaultConfig {
         applicationId = "com.whisperline.app"
@@ -31,7 +31,7 @@ android {
     externalNativeBuild {
         cmake {
             path = file("src/main/cpp/CMakeLists.txt")
-            version = "3.22.1"
+            version = "3.31.6"
         }
     }
 

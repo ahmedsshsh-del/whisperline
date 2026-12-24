@@ -45,15 +45,15 @@ size_t JitterBuffer::bufferedCountLocked() const noexcept {
 }
 
 void JitterBuffer::adaptTargetLocked() noexcept {
-    // Target delay = clamp(ceil((jitter_ms * 1.8 + 5) / 10), 1, 8) -> 10ms..80ms
+    // Target delay = clamp(ceil((jitter_ms * 1.8 + 10) / 20), 2, 8) -> 40ms..160ms
     const double jitterMs = jitterUs_ / 1000.0;
-    size_t desired = static_cast<size_t>(std::ceil((jitterMs * 1.8 + 5.0) / static_cast<double>(kFrameMs)));
+    size_t desired = static_cast<size_t>(std::ceil((jitterMs * 1.8 + 10.0) / static_cast<double>(kFrameMs)));
     desired = std::clamp(desired, kMinTargetFrames, kMaxTargetFrames);
 
     if (desired > targetFrames_) {
         targetFrames_ = desired;
         consecutiveGood_ = 0;
-    } else if (desired < targetFrames_ && consecutiveGood_ >= 100) {
+    } else if (desired < targetFrames_ && consecutiveGood_ >= 50) {
         // Step down target delay after ~1.0s of clean frames
         --targetFrames_;
         consecutiveGood_ = 0;
@@ -145,10 +145,10 @@ JitterBuffer::PopResult JitterBuffer::pop(uint8_t* outPayload, size_t maxOutByte
         }
     }
 
-    // Aggressive drift & burst control: if buffered packets exceed target + 1 (e.g. TCP/WS burst),
-    // immediately advance playout cursor down to targetFrames_ so latency never snowballs
+    // Drift & burst control: if buffered packets exceed target + 4 (e.g. TCP/WS burst),
+    // advance playout cursor so latency never snowballs while tolerating normal Wi-Fi bursts
     size_t buffered = bufferedCountLocked();
-    while (buffered > targetFrames_ + 1) {
+    while (buffered > targetFrames_ + 4) {
         Slot& dropSlot = slots_[nextPlaySeq_ & (kSlotCount - 1)];
         if (dropSlot.occupied && dropSlot.seq == nextPlaySeq_) {
             dropSlot.occupied = false;

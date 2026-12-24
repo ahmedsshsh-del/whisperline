@@ -141,6 +141,7 @@ class P2PCallTransport(
     private val callRxBytes = AtomicLong(0L)
     private val lastPunchEchoMs = AtomicLong(0L)
     private val lastPeerActivityMs = AtomicLong(0L)
+    private val directUpgradeTimestampMs = AtomicLong(0L)
     private val rxControlWindow = ReplayWindow()
     private val rxAudioWindow = ReplayWindow()
 
@@ -371,10 +372,25 @@ class P2PCallTransport(
         _relayConnected.value = false
     }
 
+    private fun isWithinDirectUpgradeGracePeriod(): Boolean {
+        val ts = directUpgradeTimestampMs.get()
+        if (ts <= 0L) return false
+        val elapsed = System.currentTimeMillis() - ts
+        return elapsed in 0 until DIRECT_UPGRADE_GRACE_MS
+    }
+
     private fun setUsingRelay(usingRelay: Boolean, reason: String) {
         val prev = _isUsingRelay.value
         if (prev != usingRelay) {
             Log.d(TAG, "isUsingRelay: $prev -> $usingRelay ($reason)")
+            if (prev && !usingRelay && (
+                    _state.value == CallConnectionState.CONNECTED ||
+                        _state.value == CallConnectionState.RINGING_IN ||
+                        _state.value == CallConnectionState.RINGING_OUT
+                    )
+            ) {
+                directUpgradeTimestampMs.set(System.currentTimeMillis())
+            }
             _isUsingRelay.value = usingRelay
             if (_state.value == CallConnectionState.CONNECTED) {
                 getNativeMediaParams()?.let { params ->
@@ -710,6 +726,10 @@ class P2PCallTransport(
     fun getCallTxBytes(): Long = callTxBytes.get()
 
     fun getCallRxBytes(): Long = callRxBytes.get()
+
+    fun notifyNativePeerActivity() {
+        lastPeerActivityMs.set(System.currentTimeMillis())
+    }
 
     private suspend fun sendPacketToPeer(wlPacket: ByteArray) {
         if (_isUsingRelay.value) {
@@ -1234,6 +1254,7 @@ class P2PCallTransport(
         callRxBytes.set(0L)
         lastPunchEchoMs.set(0L)
         lastPeerActivityMs.set(0L)
+        directUpgradeTimestampMs.set(0L)
         rxControlWindow.reset()
         rxAudioWindow.reset()
     }
@@ -1626,7 +1647,7 @@ class P2PCallTransport(
                 val nativeCb = onNativeRelayAudioPacket
                 if (nativeCb != null) {
                     lastPeerActivityMs.set(System.currentTimeMillis())
-                    if (fromRelay && !_isUsingRelay.value) {
+                    if (fromRelay && !_isUsingRelay.value && !isWithinDirectUpgradeGracePeriod()) {
                         setUsingRelay(true, "received audio packet via relay")
                     }
                     if (_state.value == CallConnectionState.RINGING_OUT) {
@@ -1859,7 +1880,7 @@ class P2PCallTransport(
             callRxBytes.addAndGet((data.size + if (fromRelay) 24 else 0).toLong())
         }
         lastPeerActivityMs.set(System.currentTimeMillis())
-        if (fromRelay && !_isUsingRelay.value) {
+        if (fromRelay && !_isUsingRelay.value && !isWithinDirectUpgradeGracePeriod()) {
             setUsingRelay(true, "received packet via relay")
         }
         if (!fromRelay && sender != WS_RELAY_SENTINEL_ADDR) {
@@ -1938,7 +1959,7 @@ class P2PCallTransport(
 
         if (!rxAudioWindow.accept(seq)) return
         lastPeerActivityMs.set(System.currentTimeMillis())
-        if (fromRelay && !_isUsingRelay.value) {
+        if (fromRelay && !_isUsingRelay.value && !isWithinDirectUpgradeGracePeriod()) {
             setUsingRelay(true, "received packet via relay")
         }
         if (!fromRelay && sender != WS_RELAY_SENTINEL_ADDR) {
@@ -2131,6 +2152,7 @@ class P2PCallTransport(
         helloAckDeferred = null
         sessionKeys = null
         activePeerAddress = null
+        directUpgradeTimestampMs.set(0L)
         setUsingRelay(false, "endCallInternal")
         txControlSeq.set(1L)
         txAudioSeq.set(1L)
@@ -2248,6 +2270,7 @@ class P2PCallTransport(
         private const val PUNCH_INTERVAL_MS = 150L
         private const val PUNCH_TIMEOUT_MS = 10_000L
         private const val DIRECT_UPGRADE_TIMEOUT_MS = 6_000L
+        private const val DIRECT_UPGRADE_GRACE_MS = 3_000L
         private const val HANDSHAKE_TIMEOUT_MS = 8_000L
         private const val KEEPALIVE_INTERVAL_MS = 5_000L
         private const val RING_RETRY_INTERVAL_MS = 1_000L
@@ -2269,7 +2292,7 @@ class P2PCallTransport(
         private const val WS_RECONNECT_MAX_DELAY_MS = 60_000L
         private const val WS_PROBE_TIMEOUT_MS = 5_000L
         private const val WS_CONNECT_WAIT_MS = 15_000L
-        private const val WS_MAX_AUDIO_QUEUE_BYTES = 1024L
+        private const val WS_MAX_AUDIO_QUEUE_BYTES = 8192L
         private val WS_RELAY_SENTINEL_ADDR = InetSocketAddress("127.0.0.1", 0)
         private val AAD_HELLO = "WL_HELLO".toByteArray(Charsets.UTF_8)
         private val AAD_HELLO_ACK = "WL_HELLO_ACK".toByteArray(Charsets.UTF_8)

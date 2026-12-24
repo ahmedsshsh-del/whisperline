@@ -72,7 +72,7 @@ bool VoiceEngine::startCall(const TransportConfig& config) {
     __android_log_print(
         ANDROID_LOG_INFO,
         kTag,
-        "Native VoiceEngine started (48kHz 10ms Opus, RNNoise=%d, relay=%d, lowLat=%d)",
+        "Native VoiceEngine started (48kHz 20ms Opus, RNNoise=%d, relay=%d, lowLat=%d)",
         dsp_.isNoiseSuppressionEnabled() ? 1 : 0,
         usingRelay ? 1 : 0,
         audioIO_.isLowLatency() ? 1 : 0
@@ -163,15 +163,16 @@ void VoiceEngine::captureWorkerLoop() {
     while (running_.load(std::memory_order_acquire)) {
         audioIO_.restartIfDisconnected();
 
+        const uint32_t wakeSeq = audioIO_.captureWakeSeq();
         const size_t avail = audioIO_.captureRing().availableRead();
         if (avail < OpusCodec::kFrameSamples) {
-            audioIO_.waitForCaptureData(/*timeoutMs=*/10);
+            audioIO_.waitForCaptureData(wakeSeq, /*timeoutMs=*/20);
             continue;
         }
 
-        // Zero-backlog guard: if startup or CPU spike left > 2 frames (20 ms) queued,
-        // discard older samples so we always encode the freshest 10 ms frame
-        if (avail > OpusCodec::kFrameSamples * 2) {
+        // Backlog guard: if startup or CPU spike left > 4 frames (80 ms) queued,
+        // discard older samples so we stay near real-time without dropping normal 20 ms HAL callbacks
+        if (avail > OpusCodec::kFrameSamples * 4) {
             audioIO_.captureRing().discard(avail - OpusCodec::kFrameSamples);
         }
 
@@ -184,11 +185,11 @@ void VoiceEngine::captureWorkerLoop() {
             continue;
         }
 
-        // Run native 48 kHz DSP (HPF + NLMS AEC + RNNoise + AGC)
+        // Run native 48 kHz DSP (HPF + 2x10ms RNNoise + VAD-gated AGC + soft limiter)
         dsp_.processCaptureFrame(pcmFrame, OpusCodec::kFrameSamples);
 
         // Periodically adapt Opus bitrate & expected packet loss % (~every 1 second)
-        if (++framesSinceAdapt >= 100) {
+        if (++framesSinceAdapt >= 50) {
             framesSinceAdapt = 0;
             const auto jbStats = jitterBuffer_.getStats();
             codec_.updateNetworkConditions(
@@ -220,12 +221,16 @@ void VoiceEngine::playbackWorkerLoop() {
 
     uint8_t opusPacket[OpusCodec::kMaxPacketBytes];
     int16_t pcmFrame[OpusCodec::kFrameSamples];
-    // Keep only 1 frame (10 ms) queued in Oboe playback ring to avoid double-buffering
-    constexpr size_t kTargetRingSamples = OpusCodec::kFrameSamples;
 
     while (running_.load(std::memory_order_acquire)) {
-        if (audioIO_.playbackRing().availableRead() >= kTargetRingSamples) {
-            audioIO_.waitForPlaybackSpace(/*timeoutMs=*/10);
+        // Keep at least 2 frames (40 ms) or 2x output burst queued so a 960-sample Oboe callback never runs dry
+        const size_t targetRingSamples = std::max<size_t>(
+            OpusCodec::kFrameSamples * 2,
+            static_cast<size_t>(audioIO_.outputFramesPerBurst()) * 2
+        );
+        const uint32_t wakeSeq = audioIO_.playbackWakeSeq();
+        if (audioIO_.playbackRing().availableRead() >= targetRingSamples) {
+            audioIO_.waitForPlaybackSpace(wakeSeq, /*timeoutMs=*/20);
             continue;
         }
 
@@ -270,7 +275,7 @@ void VoiceEngine::playbackWorkerLoop() {
                 break;
 
             case JitterBuffer::PopResult::WAIT_BUFFERING:
-                audioIO_.waitForPlaybackSpace(/*timeoutMs=*/5);
+                audioIO_.waitForPlaybackSpace(wakeSeq, /*timeoutMs=*/5);
                 continue;
         }
 
