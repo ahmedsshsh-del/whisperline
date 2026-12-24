@@ -56,6 +56,21 @@ enum class CallConnectionState {
 }
 
 /**
+ * Snapshot of active media endpoint, session keys, and relay framing parameters
+ * handed to the native C++ VoIP engine.
+ */
+data class NativeMediaParams(
+    val remoteIp: String,
+    val remotePort: Int,
+    val localPort: Int,
+    val txKey: ByteArray,
+    val rxKey: ByteArray,
+    val sessionId: ByteArray,
+    val udpRelayPrefix: ByteArray?,
+    val useWebSocketRelay: Boolean
+)
+
+/**
  * Coordinates STUN endpoint discovery, Mainline DHT signaling, UDP hole punching,
  * ephemeral X25519 + Ed25519 session handshake, encrypted control messages, and Opus audio transport.
  */
@@ -83,6 +98,8 @@ class P2PCallTransport(
     val isUsingRelay: StateFlow<Boolean> = _isUsingRelay.asStateFlow()
 
     var onAudioFrameReceived: ((Long, ByteArray) -> Unit)? = null
+    var onNativeRelayAudioPacket: ((ByteArray) -> Unit)? = null
+    var onRemoteEndpointChanged: ((NativeMediaParams) -> Unit)? = null
     var onIncomingRing: (() -> Unit)? = null
     var onCallAccepted: (() -> Unit)? = null
     var onCallRejected: (() -> Unit)? = null
@@ -358,6 +375,11 @@ class P2PCallTransport(
         if (prev != usingRelay) {
             Log.d(TAG, "isUsingRelay: $prev -> $usingRelay ($reason)")
             _isUsingRelay.value = usingRelay
+            if (_state.value == CallConnectionState.CONNECTED) {
+                getNativeMediaParams()?.let { params ->
+                    onRemoteEndpointChanged?.invoke(params)
+                }
+            }
         }
     }
 
@@ -1044,6 +1066,93 @@ class P2PCallTransport(
         endCallInternal("Call ended")
     }
 
+    /**
+     * Returns the current remote endpoint, session AEAD keys, and relay framing configuration
+     * required to start or update the native C++ VoIP engine.
+     */
+    fun getNativeMediaParams(): NativeMediaParams? {
+        val keys = sessionKeys ?: return null
+        val usingRelay = _isUsingRelay.value
+        val isWsRelay = usingRelay && parseWebSocketUrl(relayAddressString) != null
+        val udpRelayAddr = if (usingRelay && !isWsRelay) relaySocketAddr else null
+        val targetAddr = when {
+            isWsRelay -> null
+            udpRelayAddr != null -> udpRelayAddr
+            else -> activePeerAddress
+        }
+        val udpRelayPrefix = if (udpRelayAddr != null) {
+            val token = getOrDeriveRoomToken()
+            if (token != null) {
+                ByteArray(4 + RELAY_ROOM_TOKEN_SIZE + RELAY_SLOT_SIZE).apply {
+                    System.arraycopy(RELAY_FWD_MAGIC, 0, this, 0, 4)
+                    System.arraycopy(token, 0, this, 4, RELAY_ROOM_TOKEN_SIZE)
+                    System.arraycopy(mySlot, 0, this, 4 + RELAY_ROOM_TOKEN_SIZE, RELAY_SLOT_SIZE)
+                }
+            } else {
+                null
+            }
+        } else {
+            null
+        }
+        return NativeMediaParams(
+            remoteIp = targetAddr?.address?.hostAddress.orEmpty(),
+            remotePort = targetAddr?.port ?: 0,
+            localPort = router.localPort,
+            txKey = keys.txKey.copyOf(),
+            rxKey = keys.rxKey.copyOf(),
+            sessionId = keys.sessionId.copyOf(),
+            udpRelayPrefix = udpRelayPrefix,
+            useWebSocketRelay = isWsRelay
+        )
+    }
+
+    /**
+     * Pauses the Kotlin UDP receive loop and returns a dup'd socket FD for the native C++ poll() thread.
+     */
+    fun pauseUdpForNativeMedia(): Int = router.pauseForNativeTransport()
+
+    /**
+     * Resumes the Kotlin UDP receive loop once the native C++ engine has closed its dup'd FD.
+     */
+    fun resumeUdpFromNativeMedia() {
+        router.resumeFromNativeTransport()
+    }
+
+    /**
+     * Forwards non-audio packets (PKT_CONTROL, STUN, DHT, WLOK) received by the native C++ poll() loop
+     * back into UdpSocketRouter's signaling demultiplexer.
+     */
+    fun onNativeSignalingPacket(data: ByteArray, senderIp: String, senderPort: Int) {
+        if (data.size == 4 && data.contentEquals(RELAY_OK_MAGIC)) {
+            _relayConnected.value = true
+            return
+        }
+        try {
+            val addr = InetSocketAddress(InetAddress.getByName(senderIp), senderPort)
+            router.dispatchExternalPacket(data, addr)
+        } catch (e: Exception) {
+            Log.w(TAG, "onNativeSignalingPacket: invalid sender $senderIp:$senderPort: ${e.message}")
+        }
+    }
+
+    /**
+     * Sends an already-encrypted WhisperLine audio packet produced by native C++ over the active WebSocket relay.
+     */
+    fun sendRawRelayPacket(wlPacket: ByteArray) {
+        if (_state.value != CallConnectionState.CONNECTED) return
+        val ws = activeWebSocket
+        if (!_relayConnected.value || ws == null) return
+        if (ws.queueSize() > WS_MAX_AUDIO_QUEUE_BYTES) return
+        val wrapped = wrapRelayForwardPacket(wlPacket) ?: return
+        val queued = ws.send(ByteString.of(*wrapped))
+        if (queued) {
+            callTxBytes.addAndGet((24 + wlPacket.size).toLong())
+        } else {
+            _relayConnected.value = false
+            scheduleWebSocketReconnect()
+        }
+    }
+
     suspend fun sendAudioFrame(opusFrame: ByteArray) {
         if (_state.value != CallConnectionState.CONNECTED) return
         val keys = sessionKeys ?: return
@@ -1492,7 +1601,25 @@ class P2PCallTransport(
             PKT_HELLO -> handleHello(data, sender, fromRelay)
             PKT_HELLO_ACK -> handleHelloAck(data, sender, fromRelay)
             PKT_CONTROL -> handleControlPacket(data, sender, fromRelay)
-            PKT_AUDIO -> handleAudioPacket(data, sender, fromRelay)
+            PKT_AUDIO -> {
+                val nativeCb = onNativeRelayAudioPacket
+                if (nativeCb != null) {
+                    lastPeerActivityMs.set(System.currentTimeMillis())
+                    if (fromRelay && !_isUsingRelay.value) {
+                        setUsingRelay(true, "received audio packet via relay")
+                    }
+                    if (_state.value == CallConnectionState.RINGING_OUT) {
+                        _state.value = CallConnectionState.CONNECTED
+                        onCallAccepted?.invoke()
+                    }
+                    if (_state.value == CallConnectionState.CONNECTED) {
+                        callRxBytes.addAndGet((data.size + if (fromRelay) 24 else 0).toLong())
+                    }
+                    nativeCb(data)
+                } else {
+                    handleAudioPacket(data, sender, fromRelay)
+                }
+            }
         }
     }
 

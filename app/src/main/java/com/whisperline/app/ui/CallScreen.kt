@@ -1,6 +1,7 @@
 package com.whisperline.app.ui
 
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -18,6 +19,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.VolumeUp
 import androidx.compose.material.icons.filled.Call
 import androidx.compose.material.icons.filled.CallEnd
+import androidx.compose.material.icons.filled.GraphicEq
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.MicOff
@@ -29,6 +31,10 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -52,10 +58,12 @@ fun CallScreen(
     state: WhisperUiState,
     onToggleMute: () -> Unit,
     onToggleSpeaker: () -> Unit,
+    onToggleNoiseSuppression: () -> Unit = {},
     onAcceptCall: () -> Unit,
     onRejectCall: () -> Unit,
     onHangup: () -> Unit
 ) {
+    var showDiagnostics by remember { mutableStateOf(false) }
     val partnerLabel = state.pairedPeer?.label ?: "Partner"
     val statusText = when (state.callState) {
         CallConnectionState.IDLE -> "Ready"
@@ -127,7 +135,7 @@ fun CallScreen(
                 }
             }
 
-            // Center Avatar, Partner Name, State/Timer, Packet Telemetry
+            // Center Avatar, Partner Name, State/Timer, Packet Telemetry & Optional Diagnostics Overlay
             Column(
                 horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.spacedBy(14.dp)
@@ -169,31 +177,75 @@ fun CallScreen(
                 if (state.callState == CallConnectionState.CONNECTED) {
                     Surface(
                         color = MaterialTheme.colorScheme.surface,
-                        shape = RoundedCornerShape(12.dp)
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier.clickable { showDiagnostics = !showDiagnostics }
                     ) {
-                        Row(
+                        Column(
                             modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
-                            horizontalArrangement = Arrangement.spacedBy(16.dp)
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
                         ) {
-                            Text(
-                                text = "TX: ${state.packetsSent} pkts",
-                                style = MaterialTheme.typography.labelMedium,
-                                fontFamily = FontFamily.Monospace,
-                                color = WhisperMutedText
-                            )
-                            Text(
-                                text = "RX: ${state.packetsRx} pkts",
-                                style = MaterialTheme.typography.labelMedium,
-                                fontFamily = FontFamily.Monospace,
-                                color = WhisperMutedText
-                            )
-                            Text(
-                                text = UsageFormatter.formatBytes(state.callBytesTotal),
-                                style = MaterialTheme.typography.labelMedium,
-                                fontFamily = FontFamily.Monospace,
-                                fontWeight = FontWeight.SemiBold,
-                                color = WhisperEmerald
-                            )
+                            Row(
+                                horizontalArrangement = Arrangement.spacedBy(16.dp)
+                            ) {
+                                Text(
+                                    text = "TX: ${state.packetsSent} pkts",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    fontFamily = FontFamily.Monospace,
+                                    color = WhisperMutedText
+                                )
+                                Text(
+                                    text = "RX: ${state.packetsRx} pkts",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    fontFamily = FontFamily.Monospace,
+                                    color = WhisperMutedText
+                                )
+                                Text(
+                                    text = UsageFormatter.formatBytes(state.callBytesTotal),
+                                    style = MaterialTheme.typography.labelMedium,
+                                    fontFamily = FontFamily.Monospace,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = WhisperEmerald
+                                )
+                            }
+
+                            if (showDiagnostics) {
+                                val stats = state.callStats
+                                Row(
+                                    horizontalArrangement = Arrangement.spacedBy(12.dp)
+                                ) {
+                                    Text(
+                                        text = "RTT: ${stats.rttMs}ms",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        fontFamily = FontFamily.Monospace,
+                                        color = WhisperEmerald
+                                    )
+                                    Text(
+                                        text = "Jitter: %.1fms".format(stats.jitterMs),
+                                        style = MaterialTheme.typography.labelSmall,
+                                        fontFamily = FontFamily.Monospace,
+                                        color = WhisperMutedText
+                                    )
+                                    Text(
+                                        text = "Loss: %.1f%%".format(stats.packetLossPct),
+                                        style = MaterialTheme.typography.labelSmall,
+                                        fontFamily = FontFamily.Monospace,
+                                        color = if (stats.packetLossPct > 3f) WhisperAmber else WhisperMutedText
+                                    )
+                                }
+                                Text(
+                                    text = "${stats.activeCodec} (${stats.bitrateKbps}kbps) • Route: ${stats.activeRoute}",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontFamily = FontFamily.Monospace,
+                                    color = WhisperMutedText
+                                )
+                            } else {
+                                Text(
+                                    text = "Route: ${state.callStats.activeRoute} • Tap for live diagnostics",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = WhisperMutedText
+                                )
+                            }
                         }
                     }
                 }
@@ -269,6 +321,13 @@ fun CallScreen(
                             label = if (state.isMuted) "Muted" else "Mute",
                             active = state.isMuted,
                             onClick = onToggleMute
+                        )
+
+                        CallToggleCircle(
+                            icon = Icons.Default.GraphicEq,
+                            label = if (state.isNoiseSuppressionEnabled) "NS On" else "NS Off",
+                            active = state.isNoiseSuppressionEnabled,
+                            onClick = onToggleNoiseSuppression
                         )
 
                         CallToggleCircle(

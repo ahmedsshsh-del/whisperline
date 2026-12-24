@@ -23,8 +23,9 @@ import android.util.Log
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 import com.whisperline.app.MainActivity
+import com.whisperline.app.audio.CallStats
+import com.whisperline.app.audio.NativeVoiceEngine
 import com.whisperline.app.audio.RingtonePlayer
-import com.whisperline.app.audio.VoiceEngine
 import com.whisperline.app.crypto.CallLogEntry
 import com.whisperline.app.crypto.CallLogManager
 import com.whisperline.app.crypto.IdentityManager
@@ -39,8 +40,6 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
-import kotlinx.coroutines.channels.BufferOverflow
-import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -60,10 +59,12 @@ data class WhisperUiState(
     val callState: CallConnectionState = CallConnectionState.IDLE,
     val isMuted: Boolean = false,
     val isSpeakerOn: Boolean = false,
+    val isNoiseSuppressionEnabled: Boolean = true,
     val callDurationSec: Long = 0L,
     val callBytesTotal: Long = 0L,
     val packetsSent: Long = 0L,
     val packetsRx: Long = 0L,
+    val callStats: CallStats = CallStats(),
     val relayAddress: String = "",
     val relayConnected: Boolean = false,
     val isUsingRelay: Boolean = false,
@@ -107,7 +108,7 @@ class CallForegroundService : Service() {
     private lateinit var identityManager: IdentityManager
     private lateinit var callLogManager: CallLogManager
     private lateinit var transport: P2PCallTransport
-    private lateinit var voiceEngine: VoiceEngine
+    private lateinit var voiceEngine: NativeVoiceEngine
     private lateinit var ringtonePlayer: RingtonePlayer
     private lateinit var notificationManager: NotificationManager
     private var wakeLock: PowerManager.WakeLock? = null
@@ -123,12 +124,8 @@ class CallForegroundService : Service() {
     private var outgoingCallJob: Job? = null
     private var callTimerJob: Job? = null
     private var resetEndedJob: Job? = null
-    private var audioSendJob: Job? = null
-    private var audioSendChannel: Channel<ByteArray>? = null
     private val activeAudioStarted = AtomicBoolean(false)
-    private val rxPacketCounter = java.util.concurrent.atomic.AtomicLong(0L)
-    @Volatile
-    private var lastRxUiUpdateMs: Long = 0L
+    private val adoptedUdpActive = AtomicBoolean(false)
 
     private var connectivityManager: ConnectivityManager? = null
 
@@ -202,11 +199,14 @@ class CallForegroundService : Service() {
         identityManager = IdentityManager(this)
         callLogManager = CallLogManager(this)
         ringtonePlayer = RingtonePlayer(this)
-        voiceEngine = VoiceEngine(this) { err ->
+        voiceEngine = NativeVoiceEngine(this) { err ->
             updateUiState { it.copy(errorMessage = err) }
         }.apply {
             onSpeakerStateChanged = { isSpk ->
                 updateUiState { it.copy(isSpeakerOn = isSpk) }
+            }
+            onAudioRouteChanged = { route ->
+                updateUiState { it.copy(callStats = it.callStats.copy(activeRoute = route)) }
             }
         }
 
@@ -289,10 +289,11 @@ class CallForegroundService : Service() {
         outgoingCallJob?.cancel()
         callTimerJob?.cancel()
         resetEndedJob?.cancel()
-        audioSendChannel?.close()
-        audioSendJob?.cancel()
         ringtonePlayer.destroy()
-        voiceEngine.stop()
+        voiceEngine.destroy()
+        if (adoptedUdpActive.compareAndSet(true, false)) {
+            transport.resumeUdpFromNativeMedia()
+        }
         transport.close()
         releaseScreenWakeLock()
         releaseWakeLock()
@@ -304,16 +305,17 @@ class CallForegroundService : Service() {
 
     private fun initTransport() {
         transport = P2PCallTransport(identityManager, this).apply {
-            onAudioFrameReceived = { seq, opusFrame ->
-                voiceEngine.onIncomingOpusFrame(seq, opusFrame)
-                val pending = rxPacketCounter.incrementAndGet()
-                val now = System.currentTimeMillis()
-                if (pending >= 10L || now - lastRxUiUpdateMs >= 200L) {
-                    val delta = rxPacketCounter.getAndSet(0L)
-                    if (delta > 0L) {
-                        lastRxUiUpdateMs = now
-                        updateUiState { it.copy(packetsRx = it.packetsRx + delta) }
-                    }
+            onNativeRelayAudioPacket = { wlPacket ->
+                voiceEngine.onRelayPacketReceived(wlPacket)
+            }
+            onRemoteEndpointChanged = { params ->
+                if (activeAudioStarted.get()) {
+                    voiceEngine.updateRemoteEndpoint(
+                        remoteIp = params.remoteIp,
+                        remotePort = params.remotePort,
+                        udpRelayPrefix = params.udpRelayPrefix,
+                        useWebSocketRelay = params.useWebSocketRelay
+                    )
                 }
             }
             onIncomingRing = {
@@ -354,6 +356,13 @@ class CallForegroundService : Service() {
             }
         }
 
+        voiceEngine.onRelaySendPacket = { wlPacket ->
+            transport.sendRawRelayPacket(wlPacket)
+        }
+        voiceEngine.onSignalingPacketReceived = { data, senderIp, senderPort ->
+            transport.onNativeSignalingPacket(data, senderIp, senderPort)
+        }
+
         serviceScope.launch {
             transport.state.collect { connState ->
                 if (isBackgroundListening &&
@@ -385,7 +394,6 @@ class CallForegroundService : Service() {
 
         serviceScope.launch {
             transport.isUsingRelay.collect { usingRelay ->
-                voiceEngine.setRelayMode(usingRelay)
                 updateUiState { it.copy(isUsingRelay = usingRelay) }
             }
         }
@@ -687,6 +695,17 @@ class CallForegroundService : Service() {
         updateUiState { it.copy(isSpeakerOn = next) }
     }
 
+    fun toggleNoiseSuppression() {
+        val next = !_uiState.value.isNoiseSuppressionEnabled
+        voiceEngine.setNoiseSuppressionEnabled(next)
+        updateUiState {
+            it.copy(
+                isNoiseSuppressionEnabled = next,
+                callStats = it.callStats.copy(noiseSuppressionEnabled = next)
+            )
+        }
+    }
+
     fun clearError() {
         updateUiState { it.copy(errorMessage = null) }
     }
@@ -757,6 +776,7 @@ class CallForegroundService : Service() {
         if (!activeAudioStarted.compareAndSet(false, true)) return
         currentCallConnected = true
         acquireWakeLock()
+        acquireWifiLock()
         if (_uiState.value.callState != CallConnectionState.CONNECTED &&
             transport.state.value == CallConnectionState.CONNECTED
         ) {
@@ -764,43 +784,44 @@ class CallForegroundService : Service() {
         }
         startForegroundCompat(buildReadyNotification(), includeMic = hasRecordAudioPermission())
 
-        rxPacketCounter.set(0L)
-        lastRxUiUpdateMs = 0L
-        val channel = Channel<ByteArray>(capacity = 8, onBufferOverflow = BufferOverflow.DROP_OLDEST)
-        audioSendChannel?.close()
-        audioSendChannel = channel
-        audioSendJob?.cancel()
-        audioSendJob = serviceScope.launch(Dispatchers.IO) {
-            var pendingPackets = 0L
-            var lastUiUpdateMs = 0L
-            for (frame in channel) {
-                try {
-                    transport.sendAudioFrame(frame)
-                } catch (ce: CancellationException) {
-                    throw ce
-                } catch (e: Exception) {
-                    Log.w(TAG, "audioSendJob: transient send error: ${e.message}")
-                    continue
-                }
-                pendingPackets++
-                val now = System.currentTimeMillis()
-                if (pendingPackets >= 10L || now - lastUiUpdateMs >= 200L) {
-                    lastUiUpdateMs = now
-                    val delta = pendingPackets
-                    pendingPackets = 0L
-                    updateUiState { it.copy(packetsSent = it.packetsSent + delta) }
-                }
+        val mediaParams = transport.getNativeMediaParams()
+        if (mediaParams == null) {
+            Log.e(TAG, "startActiveCallAudio: missing NativeMediaParams (session keys not ready)")
+            activeAudioStarted.set(false)
+            return
+        }
+
+        val adoptedFd = if (!mediaParams.useWebSocketRelay) {
+            val fd = transport.pauseUdpForNativeMedia()
+            if (fd >= 0) {
+                adoptedUdpActive.set(true)
             }
-            if (pendingPackets > 0L) {
-                val delta = pendingPackets
-                updateUiState { it.copy(packetsSent = it.packetsSent + delta) }
-            }
+            fd
+        } else {
+            -1
         }
 
         voiceEngine.setMuted(_uiState.value.isMuted)
+        voiceEngine.setNoiseSuppressionEnabled(_uiState.value.isNoiseSuppressionEnabled)
         voiceEngine.setSpeakerphone(_uiState.value.isSpeakerOn)
-        voiceEngine.start(isRelay = transport.isUsingRelay.value) { opusFrame ->
-            channel.trySend(opusFrame)
+
+        val started = voiceEngine.startCall(
+            remoteIp = mediaParams.remoteIp,
+            remotePort = mediaParams.remotePort,
+            localPort = mediaParams.localPort,
+            sessionKey = mediaParams.txKey,
+            rxKey = mediaParams.rxKey,
+            sessionId = mediaParams.sessionId,
+            adoptedUdpFd = adoptedFd,
+            udpRelayPrefix = mediaParams.udpRelayPrefix,
+            useWebSocketRelay = mediaParams.useWebSocketRelay
+        )
+        if (!started) {
+            if (adoptedUdpActive.compareAndSet(true, false)) {
+                transport.resumeUdpFromNativeMedia()
+            }
+            activeAudioStarted.set(false)
+            return
         }
 
         callTimerJob?.cancel()
@@ -810,11 +831,18 @@ class CallForegroundService : Service() {
                 delay(1000L)
                 if (transport.state.value != CallConnectionState.CONNECTED) break
                 elapsedSec++
-                val bytesTotal = transport.getCallTxBytes() + transport.getCallRxBytes()
+                val stats = voiceEngine.getCallStats()
+                val bytesTotal = maxOf(
+                    stats.bytesSent + stats.bytesReceived,
+                    transport.getCallTxBytes() + transport.getCallRxBytes()
+                )
                 updateUiState {
                     it.copy(
                         callDurationSec = it.callDurationSec + 1L,
-                        callBytesTotal = bytesTotal
+                        callBytesTotal = bytesTotal,
+                        packetsSent = stats.packetsSent,
+                        packetsRx = stats.packetsReceived,
+                        callStats = stats
                     )
                 }
                 if (elapsedSec % 1800L == 0L) {
@@ -828,11 +856,10 @@ class CallForegroundService : Service() {
         activeAudioStarted.set(false)
         callTimerJob?.cancel()
         callTimerJob = null
-        voiceEngine.stop()
-        audioSendChannel?.close()
-        audioSendChannel = null
-        audioSendJob?.cancel()
-        audioSendJob = null
+        voiceEngine.stopCall()
+        if (adoptedUdpActive.compareAndSet(true, false)) {
+            transport.resumeUdpFromNativeMedia()
+        }
         releaseWakeLock()
         startForegroundCompat(buildReadyNotification(), includeMic = false)
     }
@@ -841,8 +868,9 @@ class CallForegroundService : Service() {
         val wasConnected = currentCallConnected
         currentCallConnected = false
         val durationSec = _uiState.value.callDurationSec
-        val txBytes = transport.getCallTxBytes()
-        val rxBytes = transport.getCallRxBytes()
+        val finalStats = voiceEngine.getCallStats()
+        val txBytes = maxOf(finalStats.bytesSent, transport.getCallTxBytes())
+        val rxBytes = maxOf(finalStats.bytesReceived, transport.getCallRxBytes())
         val viaRelay = transport.isUsingRelay.value || _uiState.value.isUsingRelay
         val updatedSummary = if (wasConnected || durationSec > 0L) {
             val partnerName = _uiState.value.pairedPeer?.label ?: "Paired Partner"
@@ -972,10 +1000,12 @@ class CallForegroundService : Service() {
                         startForeground(
                             NOTIFICATION_ID_READY,
                             notification,
-                            ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+                            ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE or
+                                ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE or
+                                ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK
                         )
                     } catch (se: SecurityException) {
-                        Log.w(TAG, "startForegroundCompat: MICROPHONE FGS denied (${se.message}), falling back to SPECIAL_USE")
+                        Log.w(TAG, "startForegroundCompat: MICROPHONE/MEDIA_PLAYBACK FGS denied (${se.message}), falling back to SPECIAL_USE")
                         startForeground(
                             NOTIFICATION_ID_READY,
                             notification,
@@ -993,7 +1023,12 @@ class CallForegroundService : Service() {
             Build.VERSION.SDK_INT >= Build.VERSION_CODES.R -> {
                 if (includeMic) {
                     try {
-                        startForeground(NOTIFICATION_ID_READY, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE)
+                        startForeground(
+                            NOTIFICATION_ID_READY,
+                            notification,
+                            ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE or
+                                ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK
+                        )
                     } catch (se: SecurityException) {
                         Log.w(TAG, "startForegroundCompat: MICROPHONE FGS denied (${se.message}), falling back")
                         startForeground(NOTIFICATION_ID_READY, notification)

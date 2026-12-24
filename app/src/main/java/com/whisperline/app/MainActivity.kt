@@ -110,6 +110,7 @@ class MainActivity : ComponentActivity() {
                         state = uiState,
                         onToggleMute = { activeService?.toggleMute() },
                         onToggleSpeaker = { activeService?.toggleSpeaker() },
+                        onToggleNoiseSuppression = { activeService?.toggleNoiseSuppression() },
                         onAcceptCall = { activeService?.acceptIncomingCall() },
                         onRejectCall = { activeService?.rejectIncomingCall() },
                         onHangup = { activeService?.hangup() }

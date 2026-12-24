@@ -7,6 +7,7 @@ plugins {
 android {
     namespace = "com.whisperline.app"
     compileSdk = 35
+    ndkVersion = "28.2.13676358"
 
     defaultConfig {
         applicationId = "com.whisperline.app"
@@ -14,6 +15,24 @@ android {
         targetSdk = 35
         versionCode = 1
         versionName = "1.0.0"
+
+        ndk {
+            abiFilters += listOf("arm64-v8a", "armeabi-v7a")
+        }
+
+        externalNativeBuild {
+            cmake {
+                cppFlags += listOf("-std=c++17", "-O3", "-fno-exceptions", "-fno-rtti")
+                arguments += listOf("-DANDROID_STL=c++_shared")
+            }
+        }
+    }
+
+    externalNativeBuild {
+        cmake {
+            path = file("src/main/cpp/CMakeLists.txt")
+            version = "3.22.1"
+        }
     }
 
     buildTypes {
@@ -37,6 +56,7 @@ android {
 
     buildFeatures {
         compose = true
+        prefab = true
     }
 
     packaging {
@@ -67,7 +87,7 @@ dependencies {
 
     implementation(libs.androidx.security.crypto)
     implementation(libs.bouncycastle.bcprov)
-    implementation(libs.concentus)
+    implementation(libs.oboe)
     implementation(libs.zxing.core)
 
     implementation(libs.androidx.camera.camera2)

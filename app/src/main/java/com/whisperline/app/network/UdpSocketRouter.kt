@@ -1,5 +1,7 @@
 package com.whisperline.app.network
 
+import android.os.ParcelFileDescriptor
+import android.system.Os
 import android.util.Log
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -18,7 +20,9 @@ import java.net.DatagramSocket
 import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.SocketException
+import java.net.SocketTimeoutException
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * Owns a single UDP [DatagramSocket] bound to `0.0.0.0` and demultiplexes incoming packets
@@ -35,6 +39,7 @@ class UdpSocketRouter(bindPort: Int = 0) : Closeable {
     private val pendingStun = ConcurrentHashMap<ByteArrayKey, CompletableDeferred<ByteArray>>()
     private val pendingDht = ConcurrentHashMap<ByteArrayKey, CompletableDeferred<BValue>>()
     private var receiveJob: Job? = null
+    private val nativeOwnsReceive = AtomicBoolean(false)
 
     @Volatile
     var onP2PPacket: ((data: ByteArray, senderAddress: InetSocketAddress) -> Unit)? = null
@@ -52,7 +57,7 @@ class UdpSocketRouter(bindPort: Int = 0) : Closeable {
     private fun createSocket(port: Int): DatagramSocket =
         DatagramSocket(null).apply {
             reuseAddress = true
-            soTimeout = 0
+            soTimeout = RECEIVE_TIMEOUT_MS
             bind(InetSocketAddress(InetAddress.getByName("0.0.0.0"), port))
         }
 
@@ -72,16 +77,63 @@ class UdpSocketRouter(bindPort: Int = 0) : Closeable {
             }
             val newSocket = createSocket(0)
             socket = newSocket
-            startReceiveLoop()
+            if (!nativeOwnsReceive.get()) {
+                startReceiveLoop()
+            }
             Log.d(TAG, "rebind: new localPort=${newSocket.localPort}")
         }
+    }
+
+    /**
+     * Pauses the Kotlin receive loop and returns a `dup()`'d file descriptor of the active
+     * NAT-punched UDP socket so the native C++ `poll()` thread can read/write directly with
+     * zero contention. Returns -1 if duplicating the FD fails.
+     */
+    fun pauseForNativeTransport(): Int {
+        synchronized(socketLock) {
+            if (socket.isClosed) return -1
+            nativeOwnsReceive.set(true)
+            receiveJob?.cancel()
+            receiveJob = null
+            return try {
+                val pfd = ParcelFileDescriptor.fromDatagramSocket(socket)
+                val rawFd = ParcelFileDescriptor.dup(pfd.fileDescriptor).detachFd()
+                Log.d(TAG, "pauseForNativeTransport: handed dup fd=$rawFd (port=${socket.localPort}) to C++")
+                rawFd
+            } catch (e: Exception) {
+                Log.w(TAG, "pauseForNativeTransport: failed to dup socket FD: ${e.message}")
+                nativeOwnsReceive.set(false)
+                startReceiveLoop()
+                -1
+            }
+        }
+    }
+
+    /**
+     * Resumes the Kotlin receive loop after the native C++ engine has closed its dup'd FD.
+     */
+    fun resumeFromNativeTransport() {
+        synchronized(socketLock) {
+            if (nativeOwnsReceive.compareAndSet(true, false) && !socket.isClosed) {
+                startReceiveLoop()
+                Log.d(TAG, "resumeFromNativeTransport: resumed Kotlin UDP receive loop (port=${socket.localPort})")
+            }
+        }
+    }
+
+    /**
+     * Cold-path entry point for non-audio packets (PKT_CONTROL, STUN, DHT) forwarded by the
+     * native C++ poll() loop while it owns the dup'd UDP socket FD.
+     */
+    fun dispatchExternalPacket(data: ByteArray, sender: InetSocketAddress) {
+        dispatchPacket(data, sender)
     }
 
     private fun startReceiveLoop() {
         val activeSocket = socket
         receiveJob = scope.launch {
             val buffer = ByteArray(MAX_PACKET_SIZE)
-            while (isActive && !activeSocket.isClosed) {
+            while (isActive && !activeSocket.isClosed && !nativeOwnsReceive.get()) {
                 try {
                     val packet = DatagramPacket(buffer, buffer.size)
                     activeSocket.receive(packet)
@@ -91,6 +143,8 @@ class UdpSocketRouter(bindPort: Int = 0) : Closeable {
                     val data = buffer.copyOf(len)
                     val sender = InetSocketAddress(packet.address, packet.port)
                     dispatchPacket(data, sender)
+                } catch (_: SocketTimeoutException) {
+                    // Periodic timeout so native handoff can pause cleanly without blocking.
                 } catch (_: SocketException) {
                     // Expected when socket is closed.
                     break
@@ -185,6 +239,7 @@ class UdpSocketRouter(bindPort: Int = 0) : Closeable {
     companion object {
         private const val TAG = "UdpSocketRouter"
         private const val MAX_PACKET_SIZE = 4096
+        private const val RECEIVE_TIMEOUT_MS = 100
         private const val STUN_HEADER_SIZE = 20
 
         private const val STUN_COOKIE_0 = 0x21.toByte()
