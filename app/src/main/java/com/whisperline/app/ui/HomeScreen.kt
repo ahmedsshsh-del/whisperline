@@ -1,6 +1,7 @@
 package com.whisperline.app.ui
 
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -63,9 +64,7 @@ import androidx.compose.ui.unit.sp
 import com.whisperline.app.crypto.CallLogEntry
 import com.whisperline.app.crypto.UsageFormatter
 import com.whisperline.app.service.WhisperUiState
-import com.whisperline.app.ui.theme.WhisperAmber
-import com.whisperline.app.ui.theme.WhisperEmerald
-import com.whisperline.app.ui.theme.WhisperMutedText
+import com.whisperline.app.ui.theme.WhisperTheme
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -126,7 +125,7 @@ fun HomeScreen(
                     Text(
                         text = "Private 2-Person Voice",
                         style = MaterialTheme.typography.bodySmall,
-                        color = WhisperMutedText
+                        color = WhisperTheme.colors.mutedText
                     )
                 }
 
@@ -143,7 +142,7 @@ fun HomeScreen(
                             modifier = Modifier
                                 .size(8.dp)
                                 .clip(CircleShape)
-                                .background(WhisperEmerald)
+                                .background(WhisperTheme.colors.emerald)
                         )
                         Text(
                             text = "No Server • Direct P2P",
@@ -159,8 +158,9 @@ fun HomeScreen(
             if (needsFullScreenIntentPermission) {
                 Card(
                     colors = CardDefaults.cardColors(
-                        containerColor = WhisperAmber.copy(alpha = 0.14f)
+                        containerColor = WhisperTheme.colors.amber.copy(alpha = 0.12f)
                     ),
+                    border = BorderStroke(1.dp, WhisperTheme.colors.amber.copy(alpha = 0.30f)),
                     shape = RoundedCornerShape(14.dp)
                 ) {
                     Row(
@@ -179,7 +179,7 @@ fun HomeScreen(
                         TextButton(onClick = onOpenFullScreenIntentSettings) {
                             Text(
                                 text = "Enable",
-                                color = WhisperAmber,
+                                color = WhisperTheme.colors.amber,
                                 fontWeight = FontWeight.SemiBold
                             )
                         }
@@ -191,8 +191,9 @@ fun HomeScreen(
             if (needsOverlayPermission) {
                 Card(
                     colors = CardDefaults.cardColors(
-                        containerColor = WhisperAmber.copy(alpha = 0.14f)
+                        containerColor = WhisperTheme.colors.amber.copy(alpha = 0.12f)
                     ),
+                    border = BorderStroke(1.dp, WhisperTheme.colors.amber.copy(alpha = 0.30f)),
                     shape = RoundedCornerShape(14.dp)
                 ) {
                     Row(
@@ -211,7 +212,7 @@ fun HomeScreen(
                         TextButton(onClick = onOpenOverlaySettings) {
                             Text(
                                 text = "Enable",
-                                color = WhisperAmber,
+                                color = WhisperTheme.colors.amber,
                                 fontWeight = FontWeight.SemiBold
                             )
                         }
@@ -223,8 +224,9 @@ fun HomeScreen(
             if (needsBatteryOptimizationExemption) {
                 Card(
                     colors = CardDefaults.cardColors(
-                        containerColor = WhisperAmber.copy(alpha = 0.14f)
+                        containerColor = WhisperTheme.colors.amber.copy(alpha = 0.12f)
                     ),
+                    border = BorderStroke(1.dp, WhisperTheme.colors.amber.copy(alpha = 0.30f)),
                     shape = RoundedCornerShape(14.dp)
                 ) {
                     Row(
@@ -243,7 +245,7 @@ fun HomeScreen(
                         TextButton(onClick = onRequestBatteryOptimizationExemption) {
                             Text(
                                 text = "Disable Battery Optimization",
-                                color = WhisperAmber,
+                                color = WhisperTheme.colors.amber,
                                 fontWeight = FontWeight.SemiBold
                             )
                         }
@@ -255,8 +257,9 @@ fun HomeScreen(
             if (!state.errorMessage.isNullOrBlank()) {
                 Card(
                     colors = CardDefaults.cardColors(
-                        containerColor = MaterialTheme.colorScheme.error.copy(alpha = 0.16f)
+                        containerColor = MaterialTheme.colorScheme.error.copy(alpha = 0.12f)
                     ),
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.error.copy(alpha = 0.30f)),
                     shape = RoundedCornerShape(14.dp)
                 ) {
                     Row(
@@ -288,6 +291,7 @@ fun HomeScreen(
                 Card(
                     modifier = Modifier.fillMaxWidth(),
                     colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                    border = BorderStroke(1.dp, WhisperTheme.colors.cardBorder),
                     shape = RoundedCornerShape(20.dp)
                 ) {
                     Column(
@@ -305,7 +309,7 @@ fun HomeScreen(
                             Icon(
                                 imageVector = Icons.Default.Shield,
                                 contentDescription = null,
-                                tint = WhisperEmerald,
+                                tint = WhisperTheme.colors.emerald,
                                 modifier = Modifier.size(32.dp)
                             )
                         }
@@ -319,7 +323,7 @@ fun HomeScreen(
                         Text(
                             text = "WhisperLine works strictly between two paired devices. Scan each other's QR code to exchange Ed25519 & X25519 keys — no accounts, no phone numbers, no servers.",
                             style = MaterialTheme.typography.bodyMedium,
-                            color = WhisperMutedText
+                            color = WhisperTheme.colors.mutedText
                         )
 
                         Spacer(modifier = Modifier.height(4.dp))
@@ -342,6 +346,7 @@ fun HomeScreen(
                 Card(
                     modifier = Modifier.fillMaxWidth(),
                     colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                    border = BorderStroke(1.dp, WhisperTheme.colors.cardBorder),
                     shape = RoundedCornerShape(20.dp)
                 ) {
                     Column(
@@ -363,7 +368,7 @@ fun HomeScreen(
                                 Icon(
                                     imageVector = Icons.Default.VerifiedUser,
                                     contentDescription = null,
-                                    tint = WhisperEmerald
+                                    tint = WhisperTheme.colors.emerald
                                 )
                             }
                             Column(modifier = Modifier.weight(1f)) {
@@ -377,7 +382,7 @@ fun HomeScreen(
                                 Text(
                                     text = "Paired • End-to-End Encrypted",
                                     style = MaterialTheme.typography.bodySmall,
-                                    color = WhisperEmerald
+                                    color = WhisperTheme.colors.emerald
                                 )
                             }
                             IconButton(
@@ -389,7 +394,7 @@ fun HomeScreen(
                                 Icon(
                                     imageVector = Icons.Default.Edit,
                                     contentDescription = "Rename Partner",
-                                    tint = WhisperMutedText
+                                    tint = WhisperTheme.colors.mutedText
                                 )
                             }
                         }
@@ -418,10 +423,10 @@ fun HomeScreen(
                                     imageVector = Icons.Default.LinkOff,
                                     contentDescription = "Unpair",
                                     modifier = Modifier.size(18.dp),
-                                    tint = WhisperMutedText
+                                    tint = WhisperTheme.colors.mutedText
                                 )
                                 Spacer(modifier = Modifier.width(4.dp))
-                                Text("Unpair", color = WhisperMutedText)
+                                Text("Unpair", color = WhisperTheme.colors.mutedText)
                             }
                         }
 
@@ -435,7 +440,7 @@ fun HomeScreen(
                                 Text(
                                     text = "SAFETY NUMBER",
                                     style = MaterialTheme.typography.labelSmall,
-                                    color = WhisperMutedText,
+                                    color = WhisperTheme.colors.mutedText,
                                     letterSpacing = 1.1.sp
                                 )
                                 Spacer(modifier = Modifier.height(4.dp))
@@ -461,7 +466,7 @@ fun HomeScreen(
                                 Text(
                                     text = "P2P Network Status",
                                     style = MaterialTheme.typography.labelMedium,
-                                    color = WhisperMutedText
+                                    color = WhisperTheme.colors.mutedText
                                 )
                                 Text(
                                     text = state.dhtStatus,
@@ -472,18 +477,18 @@ fun HomeScreen(
                                     Text(
                                         text = "Public: ${ep.publicIp}:${ep.publicPort} • Local: ${ep.localIp ?: "?"}:${ep.localPort}",
                                         style = MaterialTheme.typography.bodySmall,
-                                        color = WhisperMutedText
+                                        color = WhisperTheme.colors.mutedText
                                     )
                                     if (ep.upnpOpen) {
                                         Spacer(modifier = Modifier.height(6.dp))
                                         Surface(
                                             shape = RoundedCornerShape(999.dp),
-                                            color = WhisperEmerald.copy(alpha = 0.16f)
+                                            color = WhisperTheme.colors.emerald.copy(alpha = 0.16f)
                                         ) {
                                             Text(
                                                 text = "UPnP Port Open",
                                                 style = MaterialTheme.typography.labelSmall,
-                                                color = WhisperEmerald,
+                                                color = WhisperTheme.colors.emerald,
                                                 fontWeight = FontWeight.SemiBold,
                                                 modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
                                             )
@@ -493,14 +498,14 @@ fun HomeScreen(
                                         Text(
                                             text = "Symmetric CGNAT detected — partner needs Cone NAT / UPnP Wi-Fi",
                                             style = MaterialTheme.typography.bodySmall,
-                                            color = WhisperAmber
+                                            color = WhisperTheme.colors.amber
                                         )
                                     } else {
                                         Spacer(modifier = Modifier.height(4.dp))
                                         Text(
                                             text = "UPnP unavailable (Cone NAT)",
                                             style = MaterialTheme.typography.bodySmall,
-                                            color = WhisperMutedText
+                                            color = WhisperTheme.colors.mutedText
                                         )
                                     }
                                 }
@@ -525,7 +530,7 @@ fun HomeScreen(
                         .height(64.dp),
                     shape = RoundedCornerShape(18.dp),
                     colors = ButtonDefaults.buttonColors(
-                        containerColor = WhisperEmerald,
+                        containerColor = MaterialTheme.colorScheme.primary,
                         contentColor = MaterialTheme.colorScheme.onPrimary
                     )
                 ) {
@@ -546,6 +551,7 @@ fun HomeScreen(
                 Card(
                     modifier = Modifier.fillMaxWidth(),
                     colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                    border = BorderStroke(1.dp, WhisperTheme.colors.cardBorder),
                     shape = RoundedCornerShape(16.dp)
                 ) {
                     Column(modifier = Modifier.padding(16.dp)) {
@@ -565,13 +571,13 @@ fun HomeScreen(
                                 Text(
                                     text = "Direct encrypted endpoint token if DHT is blocked",
                                     style = MaterialTheme.typography.bodySmall,
-                                    color = WhisperMutedText
+                                    color = WhisperTheme.colors.mutedText
                                 )
                             }
                             Icon(
                                 imageVector = if (manualExpanded) Icons.Default.ExpandLess else Icons.Default.ExpandMore,
                                 contentDescription = null,
-                                tint = WhisperMutedText
+                                tint = WhisperTheme.colors.mutedText
                             )
                         }
 
@@ -616,7 +622,7 @@ fun HomeScreen(
                                                 Icon(
                                                     imageVector = Icons.Default.ContentCopy,
                                                     contentDescription = "Copy token",
-                                                    tint = WhisperEmerald
+                                                    tint = WhisperTheme.colors.emerald
                                                 )
                                             }
                                         }
@@ -657,13 +663,14 @@ fun HomeScreen(
                     else -> "Direct P2P Only"
                 }
                 val relayBadgeColor = when {
-                    state.relayConnected -> WhisperEmerald
-                    state.relayAddress.isNotBlank() -> WhisperAmber
-                    else -> WhisperMutedText
+                    state.relayConnected -> WhisperTheme.colors.emerald
+                    state.relayAddress.isNotBlank() -> WhisperTheme.colors.amber
+                    else -> WhisperTheme.colors.mutedText
                 }
                 Card(
                     modifier = Modifier.fillMaxWidth(),
                     colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                    border = BorderStroke(1.dp, WhisperTheme.colors.cardBorder),
                     shape = RoundedCornerShape(16.dp)
                 ) {
                     Column(modifier = Modifier.padding(16.dp)) {
@@ -699,7 +706,7 @@ fun HomeScreen(
                             Icon(
                                 imageVector = if (relayExpanded) Icons.Default.ExpandLess else Icons.Default.ExpandMore,
                                 contentDescription = null,
-                                tint = WhisperMutedText
+                                tint = WhisperTheme.colors.mutedText
                             )
                         }
 
@@ -711,7 +718,7 @@ fun HomeScreen(
                                 Text(
                                     text = "Stateless UDP relay used only if direct P2P hole-punching fails. All audio & keys remain end-to-end encrypted.",
                                     style = MaterialTheme.typography.bodySmall,
-                                    color = WhisperMutedText
+                                    color = WhisperTheme.colors.mutedText
                                 )
                                 OutlinedTextField(
                                     value = relayInput,
@@ -796,6 +803,7 @@ private fun CallUsageLogCard(
     Card(
         modifier = Modifier.fillMaxWidth(),
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+        border = BorderStroke(1.dp, WhisperTheme.colors.cardBorder),
         shape = RoundedCornerShape(16.dp)
     ) {
         Column(
@@ -822,13 +830,13 @@ private fun CallUsageLogCard(
                             "${entries.size} recent ${if (entries.size == 1) "call" else "calls"} logged"
                         },
                         style = MaterialTheme.typography.bodySmall,
-                        color = WhisperMutedText
+                        color = WhisperTheme.colors.mutedText
                     )
                 }
                 Icon(
                     imageVector = if (expanded) Icons.Default.ExpandLess else Icons.Default.ExpandMore,
                     contentDescription = if (expanded) "Collapse call log" else "Expand call log",
-                    tint = WhisperMutedText
+                    tint = WhisperTheme.colors.mutedText
                 )
             }
 
@@ -846,7 +854,7 @@ private fun CallUsageLogCard(
                         Text(
                             text = "TOTAL TIME",
                             style = MaterialTheme.typography.labelSmall,
-                            color = WhisperMutedText,
+                            color = WhisperTheme.colors.mutedText,
                             letterSpacing = 0.8.sp
                         )
                         Spacer(modifier = Modifier.height(2.dp))
@@ -855,7 +863,7 @@ private fun CallUsageLogCard(
                             style = MaterialTheme.typography.titleMedium,
                             fontFamily = FontFamily.Monospace,
                             fontWeight = FontWeight.Bold,
-                            color = WhisperEmerald
+                            color = WhisperTheme.colors.emerald
                         )
                     }
                 }
@@ -869,7 +877,7 @@ private fun CallUsageLogCard(
                         Text(
                             text = "TOTAL DATA",
                             style = MaterialTheme.typography.labelSmall,
-                            color = WhisperMutedText,
+                            color = WhisperTheme.colors.mutedText,
                             letterSpacing = 0.8.sp
                         )
                         Spacer(modifier = Modifier.height(2.dp))
@@ -896,7 +904,7 @@ private fun CallUsageLogCard(
                         Text(
                             text = "Recent Calls",
                             style = MaterialTheme.typography.labelMedium,
-                            color = WhisperMutedText
+                            color = WhisperTheme.colors.mutedText
                         )
                         TextButton(
                             onClick = onClear,
@@ -910,7 +918,7 @@ private fun CallUsageLogCard(
                         Text(
                             text = "No calls logged yet.",
                             style = MaterialTheme.typography.bodySmall,
-                            color = WhisperMutedText
+                            color = WhisperTheme.colors.mutedText
                         )
                     } else {
                         entries.forEachIndexed { index, entry ->
@@ -942,23 +950,23 @@ private fun CallUsageLogCard(
                                         Text(
                                             text = if (entry.isOutgoing) "Outgoing" else "Incoming",
                                             style = MaterialTheme.typography.labelSmall,
-                                            color = if (entry.isOutgoing) WhisperEmerald else WhisperAmber
+                                            color = if (entry.isOutgoing) WhisperTheme.colors.emerald else WhisperTheme.colors.amber
                                         )
                                         Text(
                                             text = "•",
                                             style = MaterialTheme.typography.labelSmall,
-                                            color = WhisperMutedText
+                                            color = WhisperTheme.colors.mutedText
                                         )
                                         Text(
                                             text = if (entry.viaRelay) "Relay" else "Direct",
                                             style = MaterialTheme.typography.labelSmall,
-                                            color = WhisperMutedText
+                                            color = WhisperTheme.colors.mutedText
                                         )
                                         if (entry.timestampMs > 0L) {
                                             Text(
                                                 text = "• ${timeFormatter.format(Date(entry.timestampMs))}",
                                                 style = MaterialTheme.typography.labelSmall,
-                                                color = WhisperMutedText
+                                                color = WhisperTheme.colors.mutedText
                                             )
                                         }
                                     }
@@ -979,7 +987,7 @@ private fun CallUsageLogCard(
                                         text = UsageFormatter.formatBytes(entry.totalBytes),
                                         style = MaterialTheme.typography.labelSmall,
                                         fontFamily = FontFamily.Monospace,
-                                        color = WhisperMutedText
+                                        color = WhisperTheme.colors.mutedText
                                     )
                                 }
                             }

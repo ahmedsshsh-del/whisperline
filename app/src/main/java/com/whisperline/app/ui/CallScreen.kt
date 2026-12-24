@@ -1,5 +1,6 @@
 package com.whisperline.app.ui
 
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -48,10 +49,7 @@ import androidx.compose.ui.unit.sp
 import com.whisperline.app.crypto.UsageFormatter
 import com.whisperline.app.network.CallConnectionState
 import com.whisperline.app.service.WhisperUiState
-import com.whisperline.app.ui.theme.WhisperAmber
-import com.whisperline.app.ui.theme.WhisperDanger
-import com.whisperline.app.ui.theme.WhisperEmerald
-import com.whisperline.app.ui.theme.WhisperMutedText
+import com.whisperline.app.ui.theme.WhisperTheme
 
 @Composable
 fun CallScreen(
@@ -76,10 +74,10 @@ fun CallScreen(
     }
 
     val statusColor = when (state.callState) {
-        CallConnectionState.CONNECTED -> WhisperEmerald
-        CallConnectionState.RINGING_IN, CallConnectionState.RINGING_OUT -> WhisperAmber
-        CallConnectionState.ENDED -> WhisperDanger
-        else -> WhisperMutedText
+        CallConnectionState.CONNECTED -> WhisperTheme.colors.emerald
+        CallConnectionState.RINGING_IN, CallConnectionState.RINGING_OUT -> WhisperTheme.colors.amber
+        CallConnectionState.ENDED -> WhisperTheme.colors.danger
+        else -> WhisperTheme.colors.mutedText
     }
 
     Scaffold(
@@ -100,7 +98,8 @@ fun CallScreen(
             ) {
                 Surface(
                     shape = RoundedCornerShape(999.dp),
-                    color = MaterialTheme.colorScheme.primaryContainer
+                    color = MaterialTheme.colorScheme.primaryContainer,
+                    border = BorderStroke(1.dp, WhisperTheme.colors.cardBorder)
                 ) {
                     Row(
                         modifier = Modifier.padding(horizontal = 14.dp, vertical = 6.dp),
@@ -110,7 +109,7 @@ fun CallScreen(
                         Icon(
                             imageVector = Icons.Default.Lock,
                             contentDescription = null,
-                            tint = if (state.isUsingRelay) WhisperAmber else WhisperEmerald,
+                            tint = if (state.isUsingRelay) WhisperTheme.colors.amber else WhisperTheme.colors.emerald,
                             modifier = Modifier.size(14.dp)
                         )
                         Text(
@@ -130,7 +129,7 @@ fun CallScreen(
                         text = "Safety Number: $safety",
                         style = MaterialTheme.typography.bodySmall,
                         fontFamily = FontFamily.Monospace,
-                        color = WhisperMutedText
+                        color = WhisperTheme.colors.mutedText
                     )
                 }
             }
@@ -151,7 +150,7 @@ fun CallScreen(
                         text = partnerLabel.firstOrNull()?.uppercaseChar()?.toString() ?: "W",
                         style = MaterialTheme.typography.displayMedium,
                         fontWeight = FontWeight.Bold,
-                        color = WhisperEmerald
+                        color = WhisperTheme.colors.emerald
                     )
                 }
 
@@ -177,6 +176,7 @@ fun CallScreen(
                 if (state.callState == CallConnectionState.CONNECTED) {
                     Surface(
                         color = MaterialTheme.colorScheme.surface,
+                        border = BorderStroke(1.dp, WhisperTheme.colors.cardBorder),
                         shape = RoundedCornerShape(12.dp),
                         modifier = Modifier.clickable { showDiagnostics = !showDiagnostics }
                     ) {
@@ -192,20 +192,20 @@ fun CallScreen(
                                     text = "TX: ${state.packetsSent} pkts",
                                     style = MaterialTheme.typography.labelMedium,
                                     fontFamily = FontFamily.Monospace,
-                                    color = WhisperMutedText
+                                    color = WhisperTheme.colors.mutedText
                                 )
                                 Text(
                                     text = "RX: ${state.packetsRx} pkts",
                                     style = MaterialTheme.typography.labelMedium,
                                     fontFamily = FontFamily.Monospace,
-                                    color = WhisperMutedText
+                                    color = WhisperTheme.colors.mutedText
                                 )
                                 Text(
                                     text = UsageFormatter.formatBytes(state.callBytesTotal),
                                     style = MaterialTheme.typography.labelMedium,
                                     fontFamily = FontFamily.Monospace,
                                     fontWeight = FontWeight.SemiBold,
-                                    color = WhisperEmerald
+                                    color = WhisperTheme.colors.emerald
                                 )
                             }
 
@@ -218,32 +218,32 @@ fun CallScreen(
                                         text = "RTT: ${stats.rttMs}ms",
                                         style = MaterialTheme.typography.labelSmall,
                                         fontFamily = FontFamily.Monospace,
-                                        color = WhisperEmerald
+                                        color = WhisperTheme.colors.emerald
                                     )
                                     Text(
                                         text = "Jitter: %.1fms".format(stats.jitterMs),
                                         style = MaterialTheme.typography.labelSmall,
                                         fontFamily = FontFamily.Monospace,
-                                        color = WhisperMutedText
+                                        color = WhisperTheme.colors.mutedText
                                     )
                                     Text(
                                         text = "Loss: %.1f%%".format(stats.packetLossPct),
                                         style = MaterialTheme.typography.labelSmall,
                                         fontFamily = FontFamily.Monospace,
-                                        color = if (stats.packetLossPct > 3f) WhisperAmber else WhisperMutedText
+                                        color = if (stats.packetLossPct > 3f) WhisperTheme.colors.amber else WhisperTheme.colors.mutedText
                                     )
                                 }
                                 Text(
                                     text = "${stats.activeCodec} (${stats.bitrateKbps}kbps) • Route: ${stats.activeRoute}",
                                     style = MaterialTheme.typography.labelSmall,
                                     fontFamily = FontFamily.Monospace,
-                                    color = WhisperMutedText
+                                    color = WhisperTheme.colors.mutedText
                                 )
                             } else {
                                 Text(
                                     text = "Route: ${state.callStats.activeRoute} • Tap for live diagnostics",
                                     style = MaterialTheme.typography.labelSmall,
-                                    color = WhisperMutedText
+                                    color = WhisperTheme.colors.mutedText
                                 )
                             }
                         }
@@ -254,7 +254,7 @@ fun CallScreen(
                     Text(
                         text = state.errorMessage,
                         style = MaterialTheme.typography.bodySmall,
-                        color = WhisperDanger,
+                        color = WhisperTheme.colors.danger,
                         textAlign = TextAlign.Center
                     )
                 }
@@ -272,7 +272,7 @@ fun CallScreen(
                     Column(horizontalAlignment = Alignment.CenterHorizontally) {
                         FloatingActionButton(
                             onClick = onRejectCall,
-                            containerColor = WhisperDanger,
+                            containerColor = WhisperTheme.colors.danger,
                             contentColor = Color.White,
                             shape = CircleShape,
                             modifier = Modifier.size(72.dp)
@@ -284,14 +284,14 @@ fun CallScreen(
                             )
                         }
                         Spacer(modifier = Modifier.height(8.dp))
-                        Text("Reject", style = MaterialTheme.typography.labelLarge, color = WhisperMutedText)
+                        Text("Reject", style = MaterialTheme.typography.labelLarge, color = WhisperTheme.colors.mutedText)
                     }
 
                     Column(horizontalAlignment = Alignment.CenterHorizontally) {
                         FloatingActionButton(
                             onClick = onAcceptCall,
-                            containerColor = WhisperEmerald,
-                            contentColor = Color.Black,
+                            containerColor = WhisperTheme.colors.emerald,
+                            contentColor = Color.White,
                             shape = CircleShape,
                             modifier = Modifier.size(72.dp)
                         ) {
@@ -302,7 +302,7 @@ fun CallScreen(
                             )
                         }
                         Spacer(modifier = Modifier.height(8.dp))
-                        Text("Accept", style = MaterialTheme.typography.labelLarge, color = WhisperMutedText)
+                        Text("Accept", style = MaterialTheme.typography.labelLarge, color = WhisperTheme.colors.mutedText)
                     }
                 }
             } else {
@@ -340,7 +340,7 @@ fun CallScreen(
 
                     FloatingActionButton(
                         onClick = onHangup,
-                        containerColor = WhisperDanger,
+                        containerColor = WhisperTheme.colors.danger,
                         contentColor = Color.White,
                         shape = CircleShape,
                         modifier = Modifier.size(72.dp)
@@ -385,7 +385,7 @@ private fun CallToggleCircle(
         Text(
             text = label,
             style = MaterialTheme.typography.labelMedium,
-            color = WhisperMutedText,
+            color = WhisperTheme.colors.mutedText,
             fontSize = 13.sp
         )
     }

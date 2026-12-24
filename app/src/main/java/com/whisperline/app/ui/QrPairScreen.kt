@@ -12,6 +12,7 @@ import androidx.camera.core.ImageAnalysis
 import androidx.camera.core.Preview
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.view.PreviewView
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
@@ -75,8 +76,7 @@ import com.google.mlkit.vision.common.InputImage
 import com.google.zxing.BarcodeFormat
 import com.google.zxing.EncodeHintType
 import com.google.zxing.qrcode.QRCodeWriter
-import com.whisperline.app.ui.theme.WhisperEmerald
-import com.whisperline.app.ui.theme.WhisperMutedText
+import com.whisperline.app.ui.theme.WhisperTheme
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 
@@ -175,7 +175,9 @@ private fun MyQrTab(myQrPayload: String) {
 
         Card(
             shape = RoundedCornerShape(24.dp),
-            colors = CardDefaults.cardColors(containerColor = androidx.compose.ui.graphics.Color.White)
+            colors = CardDefaults.cardColors(containerColor = androidx.compose.ui.graphics.Color.White),
+            border = BorderStroke(1.dp, WhisperTheme.colors.cardBorder),
+            elevation = CardDefaults.cardElevation(defaultElevation = 2.dp)
         ) {
             Box(
                 modifier = Modifier
@@ -221,7 +223,7 @@ private fun MyQrTab(myQrPayload: String) {
                     Icon(
                         imageVector = Icons.Default.ContentCopy,
                         contentDescription = "Copy QR Payload",
-                        tint = WhisperEmerald
+                        tint = WhisperTheme.colors.emerald
                     )
                 }
             }
@@ -230,7 +232,7 @@ private fun MyQrTab(myQrPayload: String) {
         Text(
             text = "Contains your Ed25519 identity key, static X25519 key, and device label.",
             style = MaterialTheme.typography.bodySmall,
-            color = WhisperMutedText,
+            color = WhisperTheme.colors.mutedText,
             textAlign = TextAlign.Center
         )
     }
@@ -277,6 +279,7 @@ private fun ScanPartnerTab(
                     .fillMaxWidth()
                     .aspectRatio(1.1f),
                 colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                border = BorderStroke(1.dp, WhisperTheme.colors.cardBorder),
                 shape = RoundedCornerShape(20.dp)
             ) {
                 Column(
@@ -289,14 +292,14 @@ private fun ScanPartnerTab(
                     Icon(
                         imageVector = Icons.Default.CameraAlt,
                         contentDescription = null,
-                        tint = WhisperEmerald,
+                        tint = WhisperTheme.colors.emerald,
                         modifier = Modifier.size(44.dp)
                     )
                     Text(
                         text = "Camera permission is needed to scan your partner's QR code.",
                         style = MaterialTheme.typography.bodyMedium,
                         textAlign = TextAlign.Center,
-                        color = WhisperMutedText
+                        color = WhisperTheme.colors.mutedText
                     )
                     Button(onClick = onRequestCameraPermission) {
                         Text("Grant Camera Permission")
